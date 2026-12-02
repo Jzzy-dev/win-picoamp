@@ -109,6 +109,8 @@ const char *net_header(net_conn *c, const char *name)
     return NULL;
 }
 
+const char *net_head(net_conn *c) { return c && c->head ? c->head : ""; }
+
 const char *net_final_url(net_conn *c) { return c ? c->url : ""; }
 bool net_is_tls(net_conn *c) { return c && c->tls; }
 

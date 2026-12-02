@@ -150,6 +150,10 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
     each other, and it answers the cartridge's ESP requests (TCP, DNS, UDP) with this PC's network, at
     USB's speed (about 1 MB/s instead of the ESP-01's 75 KB/s). A line on the screen when it comes and
     goes; `usb_cable = off` in picoamp.ini to leave the port alone.
+  * **PicoAmp for MSX over the same cable** (PicoAmp v1.9, its `picoamp*.uf2`): the cartridge says
+    "PICOAMP USB 1" and gets the same answers, so its radio, covers, lyrics, news, markets, weather,
+    Sonos and Network go over the PC's network. Its https (the ESP-01 would encrypt it): the PC
+    makes the request with its own HTTPS client (WinHTTP) and hands back the reply.
   * Only fetch videos you may download (yours, or ones their makers allow).
 
 Details below, under What it does.
