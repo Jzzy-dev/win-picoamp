@@ -51,6 +51,10 @@ typedef int sock_t;
 #include "sonos.h"
 #include "net.h"
 #include "config.h"
+#include "vstream.h"
+#include "vcap.h"
+#include "ptvconv.h"
+#include "ptvwrite.h"
 
 #define RATE        44100
 #define PCM_FRAMES  (2 * 96000)          // the PCM ring: 2 s at 96 kHz
@@ -564,6 +568,153 @@ static void screen(sock_t s)
 }
 
 // the words as the MSX shows them: rows of 40 characters at most (cut at a space), each with its line's time
+// ---------------- PicoTube: the PC's screen on the MSX (vstream.h) ----------------
+static void query(const char *path, const char *key, char *out, size_t n);
+// /video/sources: "<id> TAB <name>" a line (the names in the MSX's characters)
+static void video_sources(sock_t s)
+{
+    vcap_source src[40];
+    int n = vcap_list(src, 40);
+    char *b = malloc(40 * 140), *o = b;
+    if (!b) return;
+    for (int i = 0; i < n; i++)
+    {
+        char t[100];
+        msx_text(t, sizeof t, src[i].name);
+        o += sprintf(o, "%s\t%s\n", src[i].id, t);
+    }
+    send_text(s, "200 OK", "text/plain", b, (size_t)(o - b), "X-PicoTube: 1\r\n");
+    free(b);
+}
+
+static void video_info(char *o, size_t n)
+{
+    audio_status st;
+    audio_status_get(&st);
+    char t[600], tm[64];
+    now_title(t, sizeof t);
+    char m[100];
+    msx_text(m, 64, t);
+    int e = st.elapsed, tot = st.total;
+    if (tot > 0) snprintf(tm, sizeof tm, "%d:%02d / %d:%02d", e / 60, e % 60, tot / 60, tot % 60);
+    else snprintf(tm, sizeof tm, "%d:%02d", e / 60, e % 60);
+    snprintf(o, n, "%s\n%s  %s  VOL %d%s", m,
+             st.state == ST_PLAYING ? "PLAY " : st.state == ST_PAUSED ? "PAUSE" : "STOP ",
+             tm, st.volume, st.muted ? " MUTE" : "");
+}
+
+// /video?src=<id>&mode=s5|s5l|s8&crop=1|0&bri=-2..3&still=0..3: "PTV1", then the pictures
+// as they can go (25 a second at most). mode: SCREEN 5 in a 128 x 106 box,
+// SCREEN 5 in 192 x 144, SCREEN 8 in 128 x 106. crop: only the part of the
+// source that moves (a video in a browser's or a player's window). still: how
+// much a pixel may change before it gets a new colour (0, the default: every
+// change; 1: small changes stay).
+static void video(sock_t s, const char *path)
+{
+    char id[32], mode[8], crop_s[8], bri_s[8], still_s[8];
+    query(path, "src", id, sizeof id);
+    query(path, "mode", mode, sizeof mode);
+    query(path, "crop", crop_s, sizeof crop_s);
+    query(path, "bri", bri_s, sizeof bri_s);
+    query(path, "still", still_s, sizeof still_s);
+    if (!id[0]) u_copy(id, sizeof id, "screen");
+    int bw = 128, bh = 106, screen = 5;
+    if (!strcmp(mode, "s5l")) { bw = 192; bh = 144; }
+    else if (!strcmp(mode, "s8")) screen = 8;
+    bool crop = strcmp(crop_s, "0") != 0;
+    vcap *c = vcap_open(id);
+    if (!c) { send_text(s, "404 Not Found", "text/plain", "not there\n", 10, "X-PicoTube: 1\r\n"); return; }
+    vstream *v = vs_new();
+    vs_crop *cr = calloc(1, sizeof *cr);
+    size_t cap = vs_max_packet() + 256;
+    uint8_t *out = malloc(cap), *rgb = malloc(VS_MAX_W * VS_MAX_H * 3), *small = malloc(64 * 64 * 3);
+    const char *h = "HTTP/1.0 200 OK\r\nContent-Type: application/x-picotube\r\nX-PicoTube: 1\r\n"
+                    "Cache-Control: no-cache, no-store\r\nConnection: close\r\n\r\nPTV1";
+    // a small send buffer: what waits here is late on the MSX
+    int sb = 8192;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&sb, sizeof sb);
+    if (v && cr && out && rgb && small && send_all(s, h, strlen(h)))
+    {
+        vs_options(v, screen, atoi(bri_s));
+        vs_still(v, atoi(still_s));                     // (0 if not given)
+        sys_lock(lock);
+        screens++;
+        sys_unlock(lock);
+        uint32_t t0 = sys_millis(), next = t0, info_at = 0, frame = 0;
+        char last[220] = "";
+        while (running)
+        {
+            int sw = 0, sh = 0, w = 0, hh = 0;
+            size_t n = 0;
+            uint32_t tc = sys_millis();
+            bool got = vcap_size(c, &sw, &sh) && sw > 0 && sh > 0 && vcap_next(c);
+            if (got && crop && frame++ % 2 == 0)
+            {
+                // a small picture of the whole source for the part that moves
+                int aw = 64, ah = (int)(64L * sh / sw);
+                if (ah > 64) { ah = 64; aw = (int)(64L * sw / sh); }
+                if (aw < 4) aw = 4;
+                if (ah < 4) ah = 4;
+                if (vcap_grab(c, small, aw, ah)) vs_crop_feed(cr, small, aw, ah);
+            }
+            int px = 0, py = 0, cw = sw, ch = sh, r[4];
+            if (got && crop && vs_crop_get(cr, r))
+            {
+                px = (int)((long)sw * r[0] / 1000);
+                py = (int)((long)sh * r[1] / 1000);
+                cw = (int)((long)sw * r[2] / 1000) - px;
+                ch = (int)((long)sh * r[3] / 1000) - py;
+            }
+            if (got)
+            {
+                vs_fit(cw, ch, bw, bh, &w, &hh);
+                got = vcap_grab_part(c, rgb, w, hh, px, py, cw, ch);
+            }
+            if (!got)
+            {
+                n = vs_info("The window is gone.\nESC: back, then choose again.", out, cap);
+                send_all(s, out, n);
+                break;
+            }
+            uint32_t now = sys_millis();
+            uint32_t te = now;
+            n = vs_encode(v, rgb, w, hh, now - t0, out, cap);
+            // the PC's time for it: taking the screen, making the picture
+            {
+                uint32_t cm = te - tc, em = sys_millis() - te;
+                uint8_t *t = out + n;
+                t[0] = 'T'; t[1] = 5; t[2] = 0;
+                t[3] = (uint8_t)cm; t[4] = (uint8_t)(cm >> 8);
+                t[5] = (uint8_t)em; t[6] = (uint8_t)(em >> 8);
+                t[7] = (uint8_t)vcap_kind(c);
+                n += 8;
+            }
+            char inf[220];
+            video_info(inf, sizeof inf);
+            if (strcmp(inf, last) || now - info_at > 2000)
+            {
+                u_copy(last, sizeof last, inf);
+                info_at = now;
+                n += vs_info(inf, out + n, cap - n);
+            }
+            if (!send_all(s, out, n)) break;
+            next += 40;
+            now = sys_millis();
+            if ((int32_t)(next - now) > 0) sys_sleep_ms(next - now);
+            else next = now;
+        }
+        sys_lock(lock);
+        screens--;
+        sys_unlock(lock);
+    }
+    free(out);
+    free(rgb);
+    free(small);
+    free(cr);
+    vs_free(v);
+    vcap_close(c);
+}
+
 static char *lyrics_block(void)
 {
     int ls = lyrics_state();
@@ -1338,6 +1489,353 @@ static void web_app(sock_t s, const char *path)
     sys_unlock(lock);
 }
 
+// ---------------------------------------------------------------- PicoTube's movies for the card
+// /movies/outbox: "<size> TAB <name>" a line, what the movie window (V) gave to send;
+// /movies/get?f=NAME&o=OFFSET: the file from there (the cartridge writes it to /MOVIES);
+// /movies/done?f=NAME: the cartridge has it all
+// /movies/list?path=REL: the movie folder (the movie window's, Videos\PicoTube):
+//   "d NAME" a folder, "f SIZE MS NAME" a movie (.PTV: MS its length), a line each;
+// /movies/file?path=REL: a movie (Range: as asked), streamed to PicoTube
+static int name_cmp(const void *a, const void *b)
+{
+    const sys_dirent *x = a, *y = b;
+    if (x->is_dir != y->is_dir) return x->is_dir ? -1 : 1;
+    return u_stricmp(x->name, y->name);
+}
+static const char *movie_root(void) { return cfg.movie_dir[0] ? cfg.movie_dir : ptvconv_default_dir(); }
+
+static void movies_folder(sock_t s, const char *what, const char *path, const char *range)
+{
+    char rel[1024] = "", full[2048];
+    query(path, "path", rel, sizeof rel);
+    pct_decode(rel);
+    if (rel[0] && !rel_ok(rel)) { send_text(s, "403 Forbidden", "text/plain", "no\n", 3, NULL); return; }
+    full_path(full, sizeof full, movie_root(), rel);
+    if (!strcmp(what, "file") || !strcmp(what, "delete"))
+    {
+        const char *dot = strrchr(full, '.');
+        if (!dot || u_stricmp(dot, ".ptv")) { send_text(s, "404 Not Found", "text/plain", "not a movie\n", 12, NULL); return; }
+        if (what[0] == 'f') { send_song(s, full, "application/x-picotube", range); return; }
+        // /movies/delete?path=: PicoTube's D (into the recycle bin)
+        ptv_state st;
+        ptvconv_state(&st);
+        if (ptvconv_busy() && (!strcmp(st.part, full) || !strcmp(st.ptv, full))) { const char *e = "e IT IS BEING MADE\n"; send_text(s, "200 OK", "text/plain", e, strlen(e), NULL); return; }
+        bool ok = sys_trash_file(full);
+        const char *a = ok ? "ok\n" : "e IT CANNOT BE DELETED\n";
+        send_text(s, "200 OK", "text/plain", a, strlen(a), NULL);
+        return;
+    }
+    sys_dirent *d = NULL;
+    int n = 0;
+    if (!sys_list_dir(full, &d, &n)) { send_text(s, "404 Not Found", "text/plain", "no such folder\n", 15, NULL); return; }
+    qsort(d, (size_t)n, sizeof *d, name_cmp);
+    outbuf o = { 0 };
+    for (int i = 0; i < n; i++)
+    {
+        const char *nm = d[i].name, *dot = strrchr(nm, '.');
+        char line[600];
+        int k;
+        if (nm[0] == '.') continue;
+        if (d[i].is_dir) { if (!rel[0] && !u_stricmp(nm, "download")) continue; k = snprintf(line, sizeof line, "d %s\n", nm); }
+        else if (dot && !u_stricmp(dot, ".ptv"))
+        {
+            char fp[2600];
+            snprintf(fp, sizeof fp, "%s%s%s", full, full[0] && full[strlen(full) - 1] != '/' && full[strlen(full) - 1] != '\\' ? "/" : "", nm);
+            // and how it was made: "i SCREEN W H SOUND_KBPS LIMIT AVG" (players that do not know it skip it)
+            ptv_info in;
+            FILE *pf = sys_fopen(fp, "rb");
+            bool got = pf && ptvw_info(pf, &in);
+            if (pf) fclose(pf);
+            if (!got) memset(&in, 0, sizeof in);
+            k = snprintf(line, sizeof line, "f %llu %lu %s\n", (unsigned long long)d[i].size, (unsigned long)in.ms, nm);
+            if (got && k > 0 && k < (int)sizeof line - 60)
+                k += snprintf(line + k, sizeof line - (size_t)k, "i %d %d %d %u %u %u\n", in.screen, in.bw, in.bh, in.snd_kbps, in.limit_kbs, in.avg_kbs);
+        }
+        else continue;
+        if (k > 0 && k < (int)sizeof line) ob_add(&o, line, (size_t)k);
+    }
+    sys_free_dir(d, n);
+    send_text(s, "200 OK", "text/plain; charset=utf-8", o.b ? o.b : "", o.len, NULL);
+    free(o.b);
+}
+
+static void movies_bridge(sock_t s, const char *what, const char *path)
+{
+    char f[300], o[32], full[1100];
+    query(path, "f", f, sizeof f);
+    pct_decode(f);
+    if (!strcmp(what, "outbox"))
+    {
+        char *t = malloc(65536);
+        int n = t ? ptvconv_outbox_text(t, 65536) : 0;
+        send_text(s, "200 OK", "text/plain; charset=utf-8", t ? t : "", (size_t)n, NULL);
+        free(t);
+        return;
+    }
+    uint64_t size = 0;
+    if (!f[0] || !ptvconv_outbox_path(f, full, sizeof full, &size))
+    { send_text(s, "404 Not Found", "text/plain", "not in the outbox\n", 18, NULL); return; }
+    if (!strcmp(what, "done")) { ptvconv_outbox_done(f); send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL); return; }
+    if (strcmp(what, "get")) { send_text(s, "404 Not Found", "text/plain", "?\n", 2, NULL); return; }
+    query(path, "o", o, sizeof o);
+    uint64_t at = strtoull(o, NULL, 10);
+    FILE *fp = sys_fopen(full, "rb");
+    if (!fp || at > size) { if (fp) fclose(fp); send_text(s, "416 Range Not Satisfiable", "text/plain", "", 0, NULL); return; }
+#ifdef _WIN32
+    _fseeki64(fp, (long long)at, SEEK_SET);
+#else
+    fseeko(fp, (off_t)at, SEEK_SET);
+#endif
+    char h[200];
+    int n = snprintf(h, sizeof h, "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\nConnection: close\r\n\r\n",
+                     (unsigned long long)(size - at));
+    if (send_all(s, h, (size_t)n))
+    {
+        char *bb = malloc(16384);
+        ptvconv_outbox_sent(f, at, true);
+        while (bb && at < size)
+        {
+            size_t k = fread(bb, 1, 16384, fp);
+            if (!k || !send_all(s, bb, k)) break;
+            at += k;
+            ptvconv_outbox_sent(f, at, true);
+        }
+        free(bb);
+    }
+    ptvconv_outbox_sent(f, at, false);
+    fclose(fp);
+}
+
+
+// ---------------------------------------------------------------- YouTube for PicoTube
+// /movies/yt/search?q=WORDS (or a link; empty: the link on this PC's clipboard):
+//   "y ID MS TITLE" a video, "e WHY" when it failed; empty lines while yt-dlp works
+//   (the cartridge's WiFi gives up after a quiet 12 s)
+// /movies/yt/get?id=ID: makes the movie (Videos\PicoTube\TITLE.PTV, the sound at
+//   96 kbit/s) and plays it while it is made: "ok", "e WHY"
+// /movies/yt/status: "PHASE PCT READY MS" / NAME / what it does (PHASE: idle fetch
+//   sound pictures done failed; READY 1: start playing now)
+// /movies/yt/file?id=ID: the movie as it grows (from Range's byte; no length:
+//   it ends when the movie is made and all of it sent)
+// /movies/yt/stop: stops making it
+typedef struct { char q[600]; char *out; int n, got, page; char err[96]; volatile bool done; } yt_search_t;
+static int yt_search_main(void *arg)
+{
+    yt_search_t *y = arg;
+    y->got = ptvconv_search(y->q, y->page, 15, y->out, y->n, y->err, (int)sizeof y->err);
+    y->done = true;
+    return 0;
+}
+
+static void clipboard_text(char *out, size_t n)
+{
+    out[0] = 0;
+#ifdef _WIN32
+    if (!OpenClipboard(NULL)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *w = h ? GlobalLock(h) : NULL;
+    if (w) { WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL); out[n - 1] = 0; GlobalUnlock(h); }
+    CloseClipboard();
+#else
+    const char *e = getenv("FAKE_CLIPBOARD");
+    if (e) u_copy(out, n, e);
+#endif
+    // (its first line, trimmed)
+    char *nl = strpbrk(out, "\r\n");
+    if (nl) *nl = 0;
+}
+
+static const char *yt_phase(int ph)
+{
+    switch (ph)
+    {
+    case PTV_DOWNLOAD: return "fetch";
+    case PTV_SOUND: return "sound";
+    case PTV_PICTURES: return "pictures";
+    case PTV_DONE: return "done";
+    case PTV_FAILED: case PTV_CANCELLED: return "failed";
+    default: return "idle";
+    }
+}
+
+static void yt_file(sock_t s, const char *id, const char *range)
+{
+    uint64_t at = 0;
+    if (range)
+    {
+        const char *b = strstr(range, "bytes=");
+        if (b && b[6] == '-') { send_text(s, "416 Range Not Satisfiable", "text/plain", "", 0, NULL); return; }  // (no end yet)
+        if (b) at = strtoull(b + 6, NULL, 10);
+    }
+    ptv_state st;
+    ptvconv_state(&st);
+    if (!id[0] || strcmp(st.id, id)) { send_text(s, "404 Not Found", "text/plain", "not this one\n", 13, NULL); return; }
+    const char *h = "HTTP/1.0 206 Partial Content\r\nContent-Type: application/x-picotube\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if (!send_all(s, h, strlen(h))) return;
+    char *bb = malloc(16384);
+    uint32_t quiet = sys_millis();
+    while (bb)
+    {
+        ptvconv_state(&st);
+        if (strcmp(st.id, id)) break;
+        bool made = st.phase == PTV_DONE;
+        const char *path = made ? st.ptv : st.part;
+        size_t k = 0;
+        if (path[0])
+        {
+            FILE *f = sys_fopen(path, "rb");
+            if (f)
+            {
+#ifdef _WIN32
+                _fseeki64(f, (long long)at, SEEK_SET);
+#else
+                fseeko(f, (off_t)at, SEEK_SET);
+#endif
+                k = fread(bb, 1, 16384, f);
+                fclose(f);
+            }
+        }
+        if (k)
+        {
+            if (!send_all(s, bb, k)) break;
+            at += k;
+            quiet = sys_millis();
+            continue;
+        }
+        if (made || st.phase == PTV_FAILED || st.phase == PTV_CANCELLED) break;   // all of it (or no more coming)
+        if (sys_millis() - quiet > 60000) break;
+        sys_sleep_ms(100);
+    }
+    free(bb);
+}
+
+static void yt_bridge(sock_t s, const char *what, const char *path, const char *range)
+{
+    char id[40] = "";
+    query(path, "id", id, sizeof id);
+    for (char *c = id; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_')) { id[0] = 0; break; }
+    if (!strcmp(what, "search"))
+    {
+        yt_search_t *y = calloc(1, sizeof *y);
+        if (!y || !(y->out = malloc(8192))) { free(y); return; }
+        y->n = 8192;
+        query(path, "q", y->q, sizeof y->q);
+        pct_decode(y->q);
+        char pg[8] = "";
+        query(path, "p", pg, sizeof pg);
+        y->page = atoi(pg) > 0 ? atoi(pg) : 1;
+        if (!y->q[0]) clipboard_text(y->q, sizeof y->q);
+        const char *h = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        bool ok = send_all(s, h, strlen(h));
+        if (!y->q[0]) { const char *e = "e THE PC'S CLIPBOARD HAS NO LINK\n"; if (ok) send_all(s, e, strlen(e)); free(y->out); free(y); return; }
+        sys_thread *t = sys_thread_start(yt_search_main, y);
+        if (!t) { free(y->out); free(y); return; }
+        uint32_t t0 = sys_millis();
+        while (!y->done)
+        {
+            sys_sleep_ms(50);
+            if (ok && sys_millis() - t0 >= 2000) { t0 = sys_millis(); ok = send_all(s, "\n", 1); }
+        }
+        sys_thread_join(t);
+        if (ok)
+        {
+            if (y->got > 0) send_all(s, y->out, strlen(y->out));
+            else { char e[120]; int m = snprintf(e, sizeof e, "e %s\n", y->err); send_all(s, e, (size_t)m); }
+        }
+        free(y->out);
+        free(y);
+        return;
+    }
+    if (!strcmp(what, "get"))
+    {
+        if (!id[0]) { send_text(s, "200 OK", "text/plain", "e NO VIDEO\n", 11, NULL); return; }
+        ptv_state st;
+        ptvconv_state(&st);
+        if (ptvconv_busy() && strcmp(st.id, id)) { const char *e = "e THE PC IS MAKING ANOTHER MOVIE\n"; send_text(s, "200 OK", "text/plain", e, strlen(e), NULL); return; }
+        // PicoTube's choices (else the movie window's): r the WiFi's limit, m the screen,
+        // b the light, k the sound
+        ptv_job j;
+        memset(&j, 0, sizeof j);
+        char v[16];
+        u_copy(j.mode, sizeof j.mode, cfg.movie_mode);
+        v[0] = 0; query(path, "m", v, sizeof v);
+        if (!strcmp(v, "s8") || !strcmp(v, "s5") || !strcmp(v, "s5l")) u_copy(j.mode, sizeof j.mode, v);
+        j.bright = cfg.movie_bright;
+        v[0] = 0; query(path, "b", v, sizeof v);
+        if (v[0] && atoi(v) >= -2 && atoi(v) <= 3) j.bright = atoi(v);
+        j.kbps = 96;                        // (128 cracks over the cartridge's WiFi)
+        v[0] = 0; query(path, "k", v, sizeof v);
+        if (atoi(v) == 64 || atoi(v) == 96 || atoi(v) == 128) j.kbps = atoi(v);
+        j.max_kbs = cfg.movie_wifi == 48 ? 48 : 64;   // (it plays over the WiFi: always a limit)
+        v[0] = 0; query(path, "r", v, sizeof v);
+        if (atoi(v) >= 24 && atoi(v) <= 72) j.max_kbs = atoi(v);
+        else if (!strcmp(v, "0")) j.max_kbs = 0;        // (MAX: no limit, e.g. over the USB cable)
+        static char last[80];
+        char now_[80];
+        snprintf(now_, sizeof now_, "%s %s %d %d %d", id, j.mode, j.bright, j.kbps, j.max_kbs);
+        if (!ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id) && !strcmp(last, now_)))
+        {
+            snprintf(last, sizeof last, "%s", now_);
+            snprintf(j.src, sizeof j.src, "https://www.youtube.com/watch?v=%s", id);
+            snprintf(j.out_dir, sizeof j.out_dir, "%s", movie_root());
+            j.fps = 25;
+            j.keep_borders = cfg.movie_keep_borders;
+            snprintf(j.id, sizeof j.id, "%s", id);
+            ptvconv_start(&j);
+            ptvconv_state(&st);
+            if (st.phase == PTV_FAILED) { char e[340]; int m = snprintf(e, sizeof e, "e %s\n", st.msg); send_text(s, "200 OK", "text/plain", e, (size_t)m, NULL); return; }
+        }
+        send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL);
+        return;
+    }
+    if (!strcmp(what, "status"))
+    {
+        ptv_state st;
+        ptvconv_state(&st);
+        char b[600], msg[300];
+        snprintf(msg, sizeof msg, "%s", st.msg);
+        for (char *c = msg; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
+        int m = snprintf(b, sizeof b, "%s %d %d %lu\n%s\n%s\n", yt_phase(st.phase), st.pct, st.ready ? 1 : 0,
+                         (unsigned long)(st.dur_ms ? st.dur_ms : st.length_ms), st.name, msg);
+        send_text(s, "200 OK", "text/plain; charset=utf-8", b, (size_t)m, NULL);
+        return;
+    }
+    if (!strcmp(what, "stop"))
+    {
+        ptv_state st;
+        ptvconv_state(&st);
+        if (st.id[0]) ptvconv_cancel();         // (only PicoTube's: not one the movie window makes)
+        send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL);
+        return;
+    }
+    if (!strcmp(what, "file")) { yt_file(s, id, range); return; }
+    send_text(s, "404 Not Found", "text/plain", "?\n", 2, NULL);
+}
+
+// /speed?kb=N: N KB (at most 16 MB) as fast as it goes, for PicoTube's WiFi test;
+// kb=0: "ok" (how long an answer takes)
+static void speed(sock_t s, const char *path)
+{
+    char v[16] = "";
+    query(path, "kb", v, sizeof v);
+    long kb = atol(v);
+    if (kb <= 0) { send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL); return; }
+    if (kb > 16384) kb = 16384;
+    char h[200];
+    int m = snprintf(h, sizeof h, "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %ld\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", kb * 1024);
+    if (!send_all(s, h, (size_t)m)) return;
+    uint8_t b[16384];
+    uint32_t x = 2463534242u;
+    for (size_t i = 0; i < sizeof b; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; b[i] = (uint8_t)x; }
+    for (long left = kb * 1024; left > 0;)
+    {
+        size_t k = left > (long)sizeof b ? sizeof b : (size_t)left;
+        if (!send_all(s, b, k)) return;
+        left -= (long)k;
+    }
+}
+
 static int client_main(void *arg)
 {
     sock_t s = (sock_t)(intptr_t)arg;
@@ -1399,6 +1897,25 @@ static int client_main(void *arg)
     else if (!strcmp(p0, "/web") || !strncmp(p0, "/web/", 5)) web_app(s, path);
     else if (!strcmp(p0, "/") || !strcmp(p0, "/stream.mp3") || !strcmp(p0, "/stream") || !strcmp(p0, "/;")) stream(s, meta);
     else if (!strcmp(p0, "/screen")) screen(s);
+    else if (!strcmp(p0, "/speed")) speed(s, path);
+    else if (!strcmp(p0, "/video/sources")) video_sources(s);
+    else if (!strcmp(p0, "/video")) video(s, path);
+    else if (!strncmp(p0, "/movies/yt/", 11) || !strcmp(p0, "/movies/list") || !strcmp(p0, "/movies/file") || !strcmp(p0, "/movies/delete"))
+    {
+        char range[96] = "";
+        const char *r = strstr(lower, "\nrange:");
+        if (r)
+        {
+            r += 7;
+            while (*r == ' ') r++;
+            size_t k = 0;
+            while (r[k] && r[k] != '\r' && r[k] != '\n' && k + 1 < sizeof range) { range[k] = r[k]; k++; }
+            range[k] = 0;
+        }
+        if (p0[8] == 'y') yt_bridge(s, p0 + 11, path, range[0] ? range : NULL);
+        else movies_folder(s, p0 + 8, path, range[0] ? range : NULL);
+    }
+    else if (!strncmp(p0, "/movies/", 8)) movies_bridge(s, p0 + 8, path);
     else if (!strcmp(p0, "/cmd"))
     {
         char k[16], v[16];
@@ -1415,6 +1932,13 @@ static int client_main(void *arg)
         {
             // the volume (the player's, or the followed program's in the mixer), mute
             query(path, "v", v, sizeof v);
+            if (!v[0])
+            {
+                // d=+5 / -5: up or down from where it is (PicoTube's keys)
+                char d[16];
+                query(path, "d", d, sizeof d);
+                if (d[0]) snprintf(v, sizeof v, "%d", st.volume + atoi(d));
+            }
             if (v[0]) audio_set_volume(atoi(v) < 0 ? 0 : atoi(v) > 100 ? 100 : atoi(v));
             ok = v[0] != 0;
         }

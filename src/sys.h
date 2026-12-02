@@ -30,6 +30,7 @@ bool  sys_write_file(const char *path, const void *data, size_t len);
 int64_t sys_file_time(const char *path);   // its last change (seconds since 1970; 0: none)
 void  sys_touch(const char *path);         // its last change: now
 bool  sys_delete(const char *path);
+bool  sys_trash_file(const char *path);       // the recycle bin (Windows), else deleted
 void *sys_fopen(const char *path, const char *mode);  // a FILE *
 
 // where things are

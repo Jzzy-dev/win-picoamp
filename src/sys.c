@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 
 struct sys_thread { HANDLE h; int (*fn)(void *); void *arg; };
 struct sys_mutex  { CRITICAL_SECTION cs; };
@@ -152,6 +153,26 @@ bool sys_delete(const char *path)
     BOOL ok = DeleteFileW(w);
     free(w);
     return ok != 0;
+}
+
+bool sys_trash_file(const char *path)
+{
+    // into the recycle bin (Explorer's undo), no questions
+    wchar_t *w = wide(path);
+    if (!w) return false;
+    size_t n = wcslen(w);
+    wchar_t *dz = calloc(n + 2, sizeof *dz);            // (a list: two zeros at its end)
+    if (!dz) { free(w); return false; }
+    memcpy(dz, w, n * sizeof *dz);
+    SHFILEOPSTRUCTW op;
+    memset(&op, 0, sizeof op);
+    op.wFunc = FO_DELETE;
+    op.pFrom = dz;
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    int r = SHFileOperationW(&op);
+    free(dz);
+    free(w);
+    return r == 0 && !op.fAnyOperationsAborted;
 }
 
 static bool mkdir_one(const char *path)
@@ -355,6 +376,7 @@ int64_t sys_file_time(const char *path)
 void sys_touch(const char *path) { utime(path, NULL); }
 
 bool sys_delete(const char *path) { return !remove(path); }
+bool sys_trash_file(const char *path) { return !remove(path); }   // (the tests: no recycle bin)
 
 static bool mkdir_one(const char *path)
 {
