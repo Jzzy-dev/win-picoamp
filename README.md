@@ -62,6 +62,95 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
   * It logs in with the name the MSX sends. If the MSX sends none, it uses `usdb_user` and
     `usdb_pass` under `[usdb]` in `picoamp.ini`.
   * The cookies stay on this PC.
+* **The PC's screen on the MSX (PicoTube):** with the MSX link on, PicoTube (video on an MSX2
+  with a PicoVerse 2350) shows this PC's screen, or one of its windows, on the MSX. That can be a
+  player (VLC, Media Player) or YouTube in the browser. The sound stays on this PC.
+  * `/video/sources` lists the screens and the windows that can be shown (`<id> TAB <name>`).
+  * `/video?src=<id>` streams the picture, at most 25 a second, and only the bytes that changed
+    (`src/vstream.h` describes the stream). With `mode=`:
+    `s5` SCREEN 5 in a 128 x 106 box (16:9 is 128 x 72), 16 of the MSX's 512 colours chosen per
+    scene with ordered dithering; `s5l` the same in 192 x 144; `s8` SCREEN 8 (its 256 fixed
+    colours, dithered) in 128 x 106.
+  * `crop=1` (the default) shows only the part of the source that moves: the video in a browser's
+    or a player's window, without the page or the buttons around it (after a few seconds).
+    `crop=0` the whole window.
+  * The contrast is stretched per scene and dark scenes lifted a little; `bri=-2` to `3` makes
+    it darker or lighter.
+  * `still=0` to `3` (0 by default: every change): how much a pixel may change before it gets a new colour.
+    Small changes (noise, the video file's own compression, slow drifts) then send nothing: fewer
+    bytes over the WiFi and for the MSX to copy. Higher keeps more, but smears motion.
+  * The lines under the picture show what plays and its time. The MSX's keys arrive on `/cmd`:
+    pause, seek, next and previous, and the volume a step up or down (`k=vol&d=+5` / `d=-5`).
+  * The screen is taken with Windows' Desktop Duplication (the desktop as the graphics card has
+    it, only when it changed; GDI when that is not there), once a picture, and scaled by PicoAmp
+    itself. With each picture comes the PC's time for it; PicoTube shows it on its top line.
+  * The window must be visible on the screen: a covered part shows what covers it.
+* **Movies for PicoTube's microSD card (Y):** a window that makes PicoTube movies from a video
+  file, or from a link (YouTube and the other sites yt-dlp knows), saves them on this PC, and
+  hands them to the cartridge:
+  * It needs **ffmpeg** (and its ffprobe). Links also need **yt-dlp**: `yt-dlp.exe`, or the
+    Python module (`python -m pip install -U yt-dlp`). The window shows what it found (next to
+    PicoAmp.exe, in its `tools` folder, on the PATH, or installed with winget), and its buttons
+    install them: winget for ffmpeg, pip or winget for yt-dlp (in a console window you see).
+  * Choose a file (or drop it on the window), or paste a link; the mode (SCREEN 8, 5, 5 large)
+    and how light; the sound's bit rate (96 kbit/s; 128 can crack over the cartridge's WiFi; 64); **For:** the WiFi too (at most
+    64 KB a second, pictures and sound: the cartridge's WiFi gives about 70-80, so the movie plays over
+    it; in busy scenes fewer new pictures, the one before stays a moment), a weak WiFi (48), or the card
+    only (no limit, every picture: the sharpest);
+    **Convert**. A link is fetched small (360 lines at most) and the fetched video is deleted
+    afterwards. The movie is `NAME.PTV`, pictures and sound together (`src/ptvwrite.h` describes
+    the file), in `Videos\PicoTube` (or the folder you choose). **Also a separate MP3** adds
+    `NAME.MP3`, the sound alone (for PicoAmp, say).
+  * **Cut black borders** (on unless unticked; `movie_borders = cut | keep`): a 4:3 film inside
+    a 16:9 video (bars left and right, as many older films on YouTube), or a wide film with
+    bars above and below, is cut to the film itself before it is scaled, so it fills the MSX's
+    box (a 4:3 film: 128x96 instead of 64x48 in the middle of 128x72). ffmpeg's cropdetect looks
+    at seven places through the video first (dark scenes do not count); the result says what
+    was cut. PicoTube's YouTube movies follow the same setting.
+  * Then it asks whether to send it to the card. Yes puts it in the outbox (kept in
+    `picotube_outbox.txt`): on the MSX, PicoTube's **F** fetches it over the WiFi to `/MOVIES`
+    first (about 60 KB a second), then lists the card. It leaves the outbox once the card has it;
+    a fetch that stopped goes on where it ended. The MSX link (K) must be on.
+  * A table under **Show:** (name, size, length, screen, sound, the WiFi limit, KB a second,
+    state, the original: the link a movie was made from, its `U` packet), in a window that can
+    be made bigger:
+    * **The card's list** (what PicoTube's F fetches): **Add...** puts movies made before in it,
+      **Remove** takes one out.
+    * **This PC:** the movie folder, its folders (double click, Backspace up): **To the card**
+      puts a movie in the card's list, **Delete** into the recycle bin.
+    * **The PicoVerse's card, over the USB cable** (PicoTube 1.10): its partitions, folders and
+      movies, as the cartridge reads them; **Delete** deletes one from the card (not the one
+      that plays). `vesp_card()`: the cartridge asks for a question between its requests.
+    * Double click a movie made from a link to open it in the browser; right click (or the menu
+      key) to copy its link, show the file, and the rest; Ctrl+C copies the link, F5 lists
+      again.
+  * `/movies/outbox` (`<size> TAB <name>` a line), `/movies/get?f=NAME&o=OFFSET` and
+    `/movies/done?f=NAME` are what the cartridge asks; only the outbox's files are given.
+  * PicoTube also plays the movie folder over the network, without copying (on the MSX: **F**,
+    Network, PicoAmp on the PC): `/movies/list?path=` (`d NAME` a folder, `f SIZE MS NAME` a
+    movie and its length) and `/movies/file?path=` (Range: PicoTube seeks with it).
+  * **YouTube from the MSX:** PicoTube's browser (Network, YouTube) sends a search, a link, or
+    nothing (then the link on this PC's clipboard): `/movies/yt/search?q=` runs yt-dlp
+    (`y ID MS TITLE` a video). Choosing one, `/movies/yt/get?id=` makes its movie here (the
+    sound at 96 kbit/s, kept in the movie folder afterwards) and PicoTube plays it while it is
+    made: `/movies/yt/status` (what it does, and when it can start: once the rest will be
+    made before the player gets there) and `/movies/yt/file?id=` (the movie as it grows).
+    One movie at a time; the movie window's work is not stopped by the MSX.
+  * `/speed?kb=N`: N KB as fast as it goes (PicoTube's WiFi test; `kb=0`: just an answer).
+  * PicoTube's choices for a YouTube movie: `/movies/yt/get?id=&r=64&m=s8&b=0&k=96` (the WiFi's
+    limit, the screen, the light, the sound); `&p=2` on a search: its next 15. `/movies/delete?path=`:
+    PicoTube's D, a movie of the movie folder into the recycle bin.
+  * The movie window's tick at the card's list: each new movie straight into it, without asking.
+  * **Add...** at the card's list: movies (and MP3s) made before, chosen anywhere on the PC. The list
+    shows how each was made (its note: the screen, the sound, the WiFi's limit, KB a second).
+  * Each new movie has a note of how it was made ('N', after 'M'); `/movies/list` gives it after the
+    movie's line: `i SCREEN W H SOUND_KBPS LIMIT AVG_KBS`. YouTube's `r=0`: no limit (PicoTube's MAX).
+  * **PicoTube's USB cable** (vesp.c): with a USB cable from the PicoVerse (PicoTube 1.7) to this PC,
+    PicoAmp is the cartridge's network: it finds the cartridge's USB serial port (VID 2E8A), they greet
+    each other, and it answers the cartridge's ESP requests (TCP, DNS, UDP) with this PC's network, at
+    USB's speed (about 1 MB/s instead of the ESP-01's 75 KB/s). A line on the screen when it comes and
+    goes; `usb_cable = off` in picoamp.ini to leave the port alone.
+  * Only fetch videos you may download (yours, or ones their makers allow).
 
 Details below, under What it does.
 

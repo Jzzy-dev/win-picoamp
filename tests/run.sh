@@ -443,4 +443,169 @@ check "music bridge: nothing above the folder" "$br" "^mup 403"
 kill $SON 2>/dev/null || true
 unset PICOAMP_SSDP
 
+# PicoTube on the MSX: the PC's screen or a window (the test build's moving test picture;
+# its player window has still parts around a 16:9 video)
+sed -i "s|^msx_port = .*|msx_port = 18778|" $T/cfg/picoamp.ini
+( python3 tests/video_client.py 18778 3 "w42&crop=0" $T/video_w42.png > $T/video.log 2>&1
+  python3 tests/video_client.py 18778 7 "w42" > $T/video_crop.log 2>&1
+  python3 tests/video_client.py 18778 2 "screen&mode=s8" > $T/video_s8.log 2>&1
+  python3 tests/video_client.py 18778 2 "screen&mode=s5l&bri=2" > $T/video_s5l.log 2>&1
+  python3 tests/video_client.py 18778 3 "screen&mode=s8&still=0" > $T/video_still0.log 2>&1
+  python3 tests/video_client.py 18778 3 "screen&mode=s8&still=3" > $T/video_still3.log 2>&1 ) &
+CLI=$!
+out=$(run "msxlink on; wait 30000; msxlink off")
+wait $CLI || true
+vid=$(cat $T/video.log)
+check "picotube: the list of screens and windows" "$vid" "^sources: 200 screen	The whole screen 1280x720 | w42	Test player"
+check "picotube: the stream starts" "$vid" "^magic: b'PTV1'"
+check "picotube: the whole 4:3 window fits 128 x 96" "$vid" "^size: 128x96"
+check "picotube: about 25 pictures a second (24-26)" "$(printf '%s\n' "$vid" | sed -n 's/^pictures: .* = \([0-9]*\)\..*/\1/p')" "^2[456]$"
+check "picotube: the lines under the picture" "$vid" "^info: PicoAmp / STOP"
+check "picotube: the PC's time with each picture" "$vid" "^pc times: [0-9][0-9]*, how: T$"
+check "picotube: the volume a step down" "$vid" "^vol d=-5: 200 b'ok"
+check "picotube: the part that moves (the 16:9 video in the window)" "$(cat $T/video_crop.log)" "^size: 128x7[02]$"
+check "picotube: SCREEN 8" "$(cat $T/video_s8.log)" "^size: 128x72 SCREEN 8$"
+check "picotube: SCREEN 5 large (192 x 144 box)" "$(cat $T/video_s5l.log)" "^size: 192x108$"
+b0=$(sed -n 's/^bytes: .*, \([0-9]*\) a picture$/\1/p' $T/video_still0.log)
+b3=$(sed -n 's/^bytes: .*, \([0-9]*\) a picture$/\1/p' $T/video_still3.log)
+check "picotube: still=3 sends fewer bytes than still=0 ($b3 < $b0)" "$([ -n "$b0" ] && [ -n "$b3" ] && [ "$b3" -lt "$b0" ] && echo yes)" "^yes$"
+
+# PicoTube's movies (the movie window, Y): a video file and a link (yt-dlp: tests/fake_tools)
+# to NAME.PTV + NAME.MP3, then the outbox the cartridge fetches them from
+ffmpeg -loglevel error -y -f lavfi -i "testsrc=size=320x180:rate=25:duration=6" -f lavfi -i "sine=f=440:d=6" \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$T/Mövie test.mp4"
+export PICOAMP_MOVIES=$PWD/$T/movies PICOAMP_TOOLS=$PWD/tests/fake_tools FAKE_YTDLP_VIDEO=$PWD/$T/Mövie\ test.mp4
+( set +e
+  for i in $(seq 1 120); do curl -s -o /dev/null "http://localhost:18778/movies/outbox" && break; sleep 0.5; done
+  for u in "list?path=" ; do printf 'list ' ; curl -s "http://localhost:18778/movies/$u" | tr '\n' '|'; echo; done
+  printf 'file '; curl -s -o $T/mv_part -w '%{http_code} %{size_download}' -H 'Range: bytes=-7' "http://localhost:18778/movies/file?path=Movie%20test.PTV"; echo " $(od -An -c -N1 $T/mv_part | tr -d ' ')"
+  printf 'up '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/file?path=..%2Fpicoamp.ini"
+  for u in outbox "get?f=Movie+test.PTV&o=0" "get?f=Movie%20test.MP3&o=100" "done?f=Movie+test.MP3" outbox "get?f=..%2Fpicoamp.ini&o=0"; do
+    printf '%s ' "$u"; curl -s -o $T/mv_got -w '%{http_code} %{size_download}\n' "http://localhost:18778/movies/$u"
+    [ "$u" = outbox ] && tr '\t\n' '=|' < $T/mv_got && echo
+    [ "${u#get?f=Movie+test.PTV}" != "$u" ] && cmp -s $T/mv_got "$T/movies/Movie test.PTV" && echo "ptv same"
+  done ) > $T/movies.log 2>&1 &
+CLI=$!
+out=$(run "movietools; moviemp3 on; movie $PWD/$T/Mövie test.mp4; moviewait; moviesend; moviemp3 off; movie https://www.youtube.com/watch?v=t3st; moviewait; movie https://youtu.be/bad; moviewait; movie /no/such.mp4; moviewait; msxlink on; wait 9000; msxlink off")
+wait $CLI || true
+mv=$(cat $T/movies.log)
+check "movies: ffmpeg, ffprobe, yt-dlp found" "$out" "^tools ffmpeg=1 ffprobe=1 python=[01] ytdlp=1"
+check "movies: a file converted (name without accents)" "$out" "^movie phase=4 name='Movie test' .*pictures=150 length=6000"
+check "movies: a link converted (its title; no separate MP3 asked)" "$out" "^movie phase=4 name='Unicode Test Video t3st' .* mp3='' "
+check "movies: the sound inside the movie, the index at its end" "$(python3 tests/ptv_check.py "$T/movies/Movie test.PTV")" "^version 2 sound 1 pictures 150 audio [0-9]* keys 2 index ok$"
+check "movies: the movie folder for PicoTube (a folder's movies, their length, how made)" "$mv" "^list f [0-9]* 6000 Movie test.PTV|i 8 128 106 96 64 [0-9][0-9]*|f [0-9]* 6000 Unicode Test Video t3st.PTV|i 8 128 106 96 64 [0-9][0-9]*|$"
+check "movies: a movie's last bytes (Range: its index's place)" "$mv" "^file 206 7 Z$"
+check "movies: nothing above the movie folder" "$mv" "^up 403$"
+check "movies: a link's movie says where it came from ('U')" "$(python3 tests/ptv_check.py --src "$T/movies/Unicode Test Video t3st.PTV")" "src https://www.youtube.com/watch?v=t3st"
+check "movies: a file's movie does not" "$(python3 tests/ptv_check.py --src "$T/movies/Movie test.PTV")" "^src -$"
+check "movies: a link yt-dlp cannot fetch" "$out" "^movie phase=5 .*msg='yt-dlp: ERROR: \[youtube\] bad: Video unavailable'"
+# black borders: a 4:3 film in a 16:9 video (with a black stretch, which must not count)
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=25" -t 12 -vf "drawbox=enable='between(t,4,6)':x=0:y=0:w=iw:h=ih:color=black:t=fill,pad=640:360:(ow-iw)/2:(oh-ih)/2:black" -c:v libx264 -preset ultrafast "$T/Pillar.mp4" 2>/dev/null
+bo=$(run "movie $PWD/$T/Pillar.mp4; moviewait; movieborders keep; movie $PWD/$T/Pillar.mp4; moviewait; movieborders cut")
+check "movies: black borders cut (a 4:3 film in 16:9)" "$bo" "^movie phase=4 .*black borders cut: 320x240 of 640x360'"
+check "movies: black borders kept when asked" "$bo" "^movie phase=4 name='Pillar' .*no sound)'$"
+check "movies: not a video" "$out" "^movie phase=5 .*msg='ffprobe cannot read it"
+check "movies: the fetched video is not kept" "$(ls $T/movies/download 2>&1 | wc -l)" "^0$"
+check "movies: the outbox (the sound first)" "$mv" "^[0-9]*=Movie test.MP3|[0-9]*=Movie test.PTV|$"
+check "movies: a file whole" "$mv" "^ptv same"
+check "movies: a file from an offset" "$mv" "^get?f=Movie%20test.MP3&o=100 200 "
+check "movies: the card has it: it leaves the outbox" "$(printf '%s\n' "$mv" | grep '=Movie' | tail -1)" "^[0-9]*=Movie test.PTV|$"
+check "movies: only what is in the outbox" "$mv" "^get?f=..%2Fpicoamp.ini&o=0 404"
+
+# YouTube for PicoTube (the cartridge asks): a search, the clipboard's link, a movie
+# made at 96 kbit/s and played while it is made (/movies/yt/file grows), the status
+rm -f "$T/movies/Unicode Test Video s01.PTV"
+( set +e
+  for i in $(seq 1 120); do curl -s -o /dev/null "http://localhost:18778/movies/yt/status" && break; sleep 0.5; done
+  printf 'search '; curl -s "http://localhost:18778/movies/yt/search?q=cats+and+dogs" | grep -v '^$' | tr '\n' '|'; echo
+  printf 'slow '; curl -s "http://localhost:18778/movies/yt/search?q=slow" | tr '\n' '|'; echo
+  printf 'clip '; curl -s "http://localhost:18778/movies/yt/search?q=" | grep -v '^$' | tr '\n' '|'; echo
+  printf 'fail '; curl -s "http://localhost:18778/movies/yt/search?q=bad" | grep -v '^$' | tr '\n' '|'; echo
+  printf 'get '; curl -s "http://localhost:18778/movies/yt/get?id=s01"
+  printf 'other '; curl -s "http://localhost:18778/movies/yt/get?id=s02"
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#* * 1 }" != "$st" ] && break; sleep 0.1; done
+  printf 'ready %s\n' "$(echo "$st" | head -1)"
+  printf 'tail '; curl -s -o /dev/null -w '%{http_code}\n' -H 'Range: bytes=-7' "http://localhost:18778/movies/yt/file?id=s01"
+  curl -s -o $T/yt_grown "http://localhost:18778/movies/yt/file?id=s01"
+  printf 'status '; curl -s "http://localhost:18778/movies/yt/status" | tr '\n' '|'; echo
+  cmp -s $T/yt_grown "$T/movies/Unicode Test Video s01.PTV" && echo "grown same"
+  curl -s -o $T/yt_from -H 'Range: bytes=1000-' "http://localhost:18778/movies/yt/file?id=s01"
+  tail -c +1001 "$T/movies/Unicode Test Video s01.PTV" | cmp -s - $T/yt_from && echo "from 1000 same"
+  printf 'wrong '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/yt/file?id=s09"
+  printf 'page2 '; curl -s "http://localhost:18778/movies/yt/search?q=cats&p=2" | grep -v '^$' | head -2 | tr '\n' '|'; echo
+  printf 'count1 '; curl -s "http://localhost:18778/movies/yt/search?q=cats" | grep -c '^y '
+  printf 'opts '; curl -s "http://localhost:18778/movies/yt/get?id=s07&m=s5&k=64&r=48&b=1"
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+  printf 'optsdone %s\n' "$(echo "$st" | head -1)"
+  cp "$T/movies/Unicode Test Video s07.PTV" $T/yt_opts.ptv
+  printf 'del '; curl -s "http://localhost:18778/movies/delete?path=Unicode%20Test%20Video%20s07.PTV"
+  printf 'delgone '; [ -e "$T/movies/Unicode Test Video s07.PTV" ] && echo there || echo gone
+  printf 'delbad '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/delete?path=..%2Fpicoamp.ini"
+  printf 'speed0 '; curl -s "http://localhost:18778/speed?kb=0"
+  printf 'speed '; curl -s "http://localhost:18778/speed?kb=300" | wc -c
+) > $T/yt.log 2>&1 &
+CLI=$!
+export FAKE_YTDLP_SLOW_WORDS=slow FAKE_CLIPBOARD="https://www.youtube.com/watch?v=c1ip"
+out=$(run "msxlink on; wait 25000; msxlink off")
+wait $CLI || true
+yt=$(cat $T/yt.log)
+check "youtube: a search (titles for the MSX, lengths in ms)" "$yt" "^search y s01 62500 Sok cats and dogs nummer 1|y s02 63500 Sok cats and dogs nummer 2|y s03 64500 "
+check "youtube: a slow search keeps the line alive (empty lines)" "$yt" "^slow ||y s01"
+check "youtube: nothing typed: the link on the PC's clipboard" "$yt" "^clip y c1ip 0 The linked video|$"
+check "youtube: a search yt-dlp cannot do" "$yt" "^fail e ERROR YOUTUBE BAD VIDEO UNAVAILABLE|$"
+check "youtube: making one" "$yt" "^get ok$"
+check "youtube: one at a time" "$yt" "^other e THE PC IS MAKING ANOTHER MOVIE$"
+check "youtube: ready to play while it is made" "$yt" "^ready [a-z]* [0-9-]* 1 6000$"
+check "youtube: no tail before it is made (no index yet)" "$yt" "^tail 416$"
+check "youtube: the growing file is the movie" "$yt" "^grown same$"
+check "youtube: from a byte on" "$yt" "^from 1000 same$"
+check "youtube: only the one being made" "$yt" "^wrong 404$"
+check "youtube: the second page (16-30)" "$yt" "^page2 y s16 77500 Sok cats nummer 16|y s17 "
+check "youtube: 15 a page" "$yt" "^count1 15$"
+check "youtube: PicoTube's choices" "$yt" "^opts ok$"
+check "youtube: made with them" "$yt" "^optsdone done 100 1 6000$"
+check "delete: PicoTube's D (the recycle bin; here deleted)" "$yt" "^del ok$"
+check "delete: it is gone" "$yt" "^delgone gone$"
+check "delete: only movies in the movie folder" "$yt" "^delbad 403$"
+check "speed test: an answer" "$yt" "^speed0 ok$"
+check "speed test: 300 KB" "$yt" "^speed 307200$"
+
+# PicoTube's USB cable: PicoAmp as the cartridge's ESP (a pty for the USB serial port)
+usb=$(python3 tests/usb_cart.py $BIN $T/cfg 18778 2>&1)
+echo "$usb" | sed 's/^/    usb: /' | head -30
+check "usb: the cartridge's hello is answered" "$usb" "^hello ok$"
+check "usb: the network is open" "$usb" "^netstate 0 \[2\]$"
+check "usb: DNS" "$usb" "^dns 0 127.0.0.1$"
+check "usb: DNS, no such host" "$usb" "^dnsbad 2$"
+check "usb: TCP to PicoAmp" "$usb" "^open 0 \[1\]$"
+check "usb: the request sent" "$usb" "^send 0$"
+check "usb: its answer" "$usb" "^http HTTP/1.0 200 OK length True$"
+check "usb: all 2 MB, then the end" "$usb" "^rcv end rc 11 bytes 2097152$"
+check "usb: closed" "$usb" "^close 0$"
+check "usb: closed twice: not open" "$usb" "^closeagain 11$"
+check "usb: a refused connection" "$usb" "^refused 3$"
+check "usb: no TLS" "$usb" "^tls 3$"
+check "usb: UDP (SSDP's way)" "$usb" "^udprcv 0 HTTP/1.1 200 OK True$"
+check "usb: an unknown request" "$usb" "^unknown 1$"
+check "usb: PicoAmp says it was connected" "$usb" "^usb connected=0 requests=[0-9]*"
+
+# the WiFi's limit: a busy movie (noise) at most 64 KB a second, the same without it more
+ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=25,noise=alls=80:allf=t+u" -f lavfi -i "sine=f=440:d=8" \
+    -t 8 -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/Busy.mp4"
+rm -f "$T/movies/Busy"*.PTV
+out=$(run "moviewifi off; movie $PWD/$T/Busy.mp4; moviewait")
+cp "$T/movies/Busy.PTV" "$T/busy_free.ptv" 2>/dev/null; rm -f "$T/movies/Busy"*.PTV
+out=$(run "moviewifi 64; movie $PWD/$T/Busy.mp4; moviewait; moviewifi 64")
+free=$(python3 tests/ptv_check.py --rate "$T/busy_free.ptv" | tail -1)
+lim=$(python3 tests/ptv_check.py --rate "$T/movies/Busy.PTV" | tail -1)
+echo "busy: free $free, limited $lim"
+check "the WiFi's limit: without it a busy movie needs more" "$free" "^rate [1-9][0-9][0-9] "
+check "the WiFi's limit: about 64 KB/s (the index, its start; any second under 80)" "$lim" "^rate 6[0-7] most [0-7][0-9]$"
+check "the note: the limit, the sound, the average" "$(python3 tests/ptv_check.py --note "$T/movies/Busy.PTV")" "^note sound 96 limit 64 avg 6[0-9] light 0$"
+check "the note: no limit" "$(python3 tests/ptv_check.py --note "$T/busy_free.ptv")" "^note sound 96 limit 0 avg [1-9][0-9][0-9] light 0$"
+check "the WiFi's limit: still a whole movie" "$(python3 tests/ptv_check.py "$T/movies/Busy.PTV")" "^version 2 sound 1 pictures 200 .* index ok"
+check "youtube: done, its name" "$yt" "^status done 100 1 6000|Unicode Test Video s01|Done"
+check "youtube: the sound at 96 kbit/s" "$(python3 tests/ptv_check.py --kbps "$T/movies/Unicode Test Video s01.PTV")" "kbps 96 screen 8"
+check "youtube: PicoTube's choices: SCREEN 5, 64 kbit/s" "$(python3 tests/ptv_check.py --kbps $T/yt_opts.ptv)" "kbps 64 screen 5"
+check "youtube: its note says how it was made" "$(python3 tests/ptv_check.py --note $T/yt_opts.ptv)" "^note sound 64 limit 48 avg [1-9][0-9]* light 1$"
 [ $fail = 0 ] && echo "all checks passed" || { echo "some checks FAILED"; exit 1; }

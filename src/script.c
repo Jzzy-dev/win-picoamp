@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vesp.h"
 #include "script.h"
 #include "gfx.h"
 #include "ui.h"
@@ -9,6 +10,10 @@
 #include "png.h"
 #include "sys.h"
 #include "util.h"
+#include "ptvconv.h"
+#include "config.h"
+
+static bool movie_wait;   // moviewait: until the movie is made
 
 static char    *text, *cur;
 static FILE    *out;
@@ -41,6 +46,16 @@ bool script_step(void)
     if (!cur) return false;
     if (until && (int32_t)(sys_millis() - until) < 0) return true;
     until = 0;
+    if (movie_wait)
+    {
+        if (ptvconv_busy()) { until = sys_millis() + 100; return true; }
+        movie_wait = false;
+        ptv_state s;
+        ptvconv_state(&s);
+        fprintf(out, "movie phase=%d name='%s' ptv='%s' mp3='%s' pictures=%u length=%u msg='%s'\n",
+                s.phase, s.name, s.ptv, s.mp3, (unsigned)s.pictures, (unsigned)s.length_ms, s.msg);
+        fflush(out);
+    }
     char *cmd;
     while ((cmd = u_token(&cur, ";\n")))
     {
@@ -96,7 +111,62 @@ bool script_step(void)
             free(d);
         }
         else if (!strcmp(cmd, "follow")) audio_follow_system();
-        else if (!strcmp(cmd, "msxlink")) ui_msx_link(strcmp(a, "off") != 0);     // msxlink on / off      // another program's music (Spotify ...)
+        else if (!strcmp(cmd, "msxlink")) ui_msx_link(strcmp(a, "off") != 0);
+        else if (!strcmp(cmd, "outboxadd")) ptvconv_outbox_add(a);          // outboxadd PATH: into the card's list
+        else if (!strcmp(cmd, "usb")) { if (strcmp(a, "off")) vesp_start(); else vesp_stop(); }     // usb on / off: PicoTube's cable
+        else if (!strcmp(cmd, "usbcard"))                                  // usbcard V | L 0:/MOVIES | D path
+        {
+            char *o = malloc(8192);
+            if (o)
+            {
+                bool ok = vesp_card(a, o, 8192, 5000);
+                for (char *c = o; *c; c++) if (*c == '\n') *c = '|'; else if (*c == '\t') *c = '~';
+                fprintf(out, "usbcard %s: %s\n", ok ? "ok" : "none", o);
+                free(o);
+            }
+        }
+        else if (!strcmp(cmd, "usbstate"))
+        {
+            char m[160];
+            uint64_t b;
+            uint32_t r;
+            vesp_state(m, sizeof m);
+            vesp_counts(&b, &r);
+            fprintf(out, "usb connected=%d requests=%u bytes=%llu (%s)\n", vesp_connected(), r, (unsigned long long)b, m);
+        }     // msxlink on / off      // another program's music (Spotify ...)
+        // PicoTube's movies: movietools | movie <file or link> | moviewait | moviesend | moviestop
+        else if (!strcmp(cmd, "movietools"))
+        {
+            ptv_tools t;
+            ptvconv_check(&t);
+            fprintf(out, "tools ffmpeg=%d ffprobe=%d python=%d ytdlp=%d module=%d ('%s')\n", t.ffmpeg.ok, t.ffprobe.ok, t.python.ok, t.ytdlp.ok, t.ytdlp_module, t.ytdlp.version);
+        }
+        else if (!strcmp(cmd, "movie"))
+        {
+            ptv_job j;
+            memset(&j, 0, sizeof j);
+            u_copy(j.src, sizeof j.src, a);
+            u_copy(j.mode, sizeof j.mode, cfg.movie_mode);
+            j.bright = cfg.movie_bright;
+            j.fps = 25;
+            j.kbps = cfg.movie_kbps;
+            j.keep_mp3 = cfg.movie_mp3;
+            j.keep_borders = cfg.movie_keep_borders;
+            j.max_kbs = cfg.movie_wifi > 0 ? cfg.movie_wifi : 0;
+            fprintf(out, "movie start=%d\n", ptvconv_start(&j));
+        }
+        else if (!strcmp(cmd, "moviewait")) { movie_wait = true; until = sys_millis() + 100; return true; }
+        else if (!strcmp(cmd, "moviestop")) ptvconv_cancel();
+        else if (!strcmp(cmd, "moviemp3")) cfg.movie_mp3 = strcmp(a, "off") != 0;
+        else if (!strcmp(cmd, "movieborders")) cfg.movie_keep_borders = !strcmp(a, "keep");     // movieborders cut | keep
+        else if (!strcmp(cmd, "moviewifi")) cfg.movie_wifi = !strcmp(a, "off") ? -1 : atoi(a);   // moviewifi 64 | 48 | off
+        else if (!strcmp(cmd, "moviesend"))
+        {
+            ptv_state s;
+            ptvconv_state(&s);
+            if (s.mp3[0]) ptvconv_outbox_add(s.mp3);
+            if (s.ptv[0]) ptvconv_outbox_add(s.ptv);
+        }
         else if (!strcmp(cmd, "where")) fprintf(out, "settings %s\n", sys_config_dir());
         else if (!strcmp(cmd, "quit")) { cur = NULL; fflush(out); return false; }
         else fprintf(out, "unknown command %s\n", cmd);

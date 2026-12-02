@@ -29,6 +29,7 @@
 #include "radiodir.h"
 #include "nowplaying.h"
 #include "msxlink.h"
+#include "vesp.h"
 
 #define LIST_ROW 19
 #define LIST_N   4
@@ -962,7 +963,7 @@ static void draw_help(void)
         { A_NORM, "F          favourite+ D, DEL favourite-" },
         { A_NORM, "I          pictures   Ctrl+Up/Down fav" },
         { A_NORM, "O          stations   K      MSX link" },
-        { A_NORM, "$          markets    ? F1   this help" },
+        { A_NORM, "$          markets    Y      MSX movies" },
         { COL(CYAN, NAVY), "Window: F11 or Alt+Enter full screen," },
         { COL(CYAN, NAVY), "  F2 scaling, F3 scan lines, F4 on top," },
         { COL(CYAN, NAVY), "  F5 covers: sharp / as the MSX (8-bit)," },
@@ -972,7 +973,7 @@ static void draw_help(void)
         { COL(CYAN, NAVY), "  (on VOL: the wheel sets the volume)" },
         { COL(CYAN, NAVY), "Drop music, .m3u/.pls or .opml files" },
         { COL(CYAN, NAVY), "  on the window: play them, add them" },
-        { COL(GREY, NAVY), "press a key" },
+        { COL(GREY, NAVY), "press a key   (? or F1: this help)" },
     };
     gfx_clear(NAVY);
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; i++)
@@ -1053,6 +1054,18 @@ void ui_frame(void)
         cfg.muted = st.muted;
     }
     msxlink_tick();
+    {
+        // PicoTube's USB cable: say when the cartridge comes and goes
+        static bool was;
+        bool now_ = vesp_connected();
+        if (now_ != was)
+        {
+            char m[160];
+            vesp_state(m, sizeof m);
+            ui_message(now_ ? m : "PicoTube's USB cable: the cartridge went (its WiFi again)", false);
+            was = now_;
+        }
+    }
     viz_poll(st.state == ST_PLAYING && !st.buffering, &viz);
     clock_service_tick();
     loading_poll();
@@ -1211,6 +1224,7 @@ void ui_key(int k)
     case '$': ui_page(PG_MARKETS); return;
     case 'L': ui_page(PG_LYRICS); return;
     case 'K': ui_msx_link(!msxlink_on()); return;
+    case 'Y': plat_movie_window(); return;
     case 'F': fav_add(); return;
     case 'D': case K_DEL: fav_del(); return;
     case K_CTRL_UP: case K_CTRL_DOWN:
@@ -1384,5 +1398,6 @@ void ui_init(void)
     open_place(cfg.start_path, NULL);
     if (!list.ok) open_place("", NULL);
     if (cfg.msx_link && !msxlink_start(cfg.msx_port, cfg.msx_kbps)) ui_message(msxlink_error(), true);
+    if (!cfg.usb_off) vesp_start();             // (PicoTube's USB cable: looked for all the time)
     (void)playing_place;
 }

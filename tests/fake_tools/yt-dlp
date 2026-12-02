@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+# A stand-in for yt-dlp in the tests: "fetches" a link by copying
+# $FAKE_YTDLP_VIDEO, printing what the real one prints with PicoAmp's options.
+import os, shutil, sys, time
+a = sys.argv[1:]
+if '--version' in a:
+    print('2026.11.01 (fake)'); sys.exit(0)
+link = a[a.index('--') + 1]
+if '--flat-playlist' in a:
+    # a search (ytsearchN:WORDS) or a link: its videos, as --print asks
+    tpl = a[a.index('--print') + 1]
+    if 'nothing' in link: sys.exit(0)
+    if 'bad' in link:
+        print('ERROR: [youtube] bad: Video unavailable'); sys.exit(1)
+    if link.startswith('ytsearch'):
+        n, words = link[8:].split(':', 1)
+        items = [('s%02d' % i, 61.5 + i, 'Søk %s nummer %d' % (words, i)) for i in range(1, int(n) + 1)]
+        lo, hi = a[a.index('-I') + 1].split(':')
+        items = items[int(lo) - 1:int(hi)]
+    else:
+        items = [(link.rsplit('=', 1)[-1], 'NA', 'The linked video')]
+    if os.environ.get('FAKE_YTDLP_SLOW_WORDS', '-') in link: time.sleep(5)
+    for vid, dur, title in items:
+        print(tpl.replace('%(id)s', vid).replace('%(duration)s', str(dur)).replace('%(title)s', title), flush=True)
+    sys.exit(0)
+tmpl = a[a.index('-o') + 1]
+prints = [a[i + 1] for i, x in enumerate(a) if x == '--print']
+assert '--ffmpeg-location' in a and '--no-playlist' in a
+if 'bad' in link:
+    print('ERROR: [youtube] bad: Video unavailable'); sys.exit(1)
+vid = link.rsplit('=', 1)[-1]
+title = 'Ünïcode Test – Video %s' % vid
+for p in prints:
+    if p.startswith('before_dl:'): print(p[10:].replace('%(title)s', title), flush=True)
+for pc in (0.0, 12.5, 55.1, 100.0):
+    print('[download] %5.1f%% of 1.20MiB at 2.00MiB/s ETA 00:01' % pc, flush=True); time.sleep(0.05)
+out = tmpl.replace('%(id)s', vid).replace('%(ext)s', 'mkv')
+shutil.copy(os.environ['FAKE_YTDLP_VIDEO'], out)
+for p in prints:
+    if p.startswith('after_move:'): print(p[11:].replace('%(filepath)s', out), flush=True)

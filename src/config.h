@@ -17,6 +17,14 @@ typedef struct
     int    view;             // 0 spectrum, 1 scope
     char   music_dir[1024];  // the [Music] entry of the list
     char   sing_dir[1024];   // PicoSing's songs on this PC ("": the music folder)
+    char   movie_dir[1024];  // PicoTube's converted movies ("": Videos\PicoTube)
+    char   movie_mode[8];    // s8, s5, s5l
+    int    movie_bright;     // -2 .. 3
+    int    movie_kbps;       // the sound inside the movie: 128, 96, 64
+    bool   movie_mp3;        // also NAME.MP3, the sound alone
+    bool   movie_send;       // each new movie into the card's list without asking
+    bool   movie_keep_borders;   // keep black borders (default: cut, a 4:3 film in a 16:9 video fills more)
+    int    movie_wifi;       // the data rate's limit, KB/s: 64, 48, -1 none (0: not set, 64)
     char   start_path[2048]; // the list's folder when it was closed
     // the window
     int    win_x, win_y, win_w, win_h;   // client size; x = y = -1: let Windows choose
@@ -57,6 +65,7 @@ typedef struct
     bool   pic_shuffle;
     char   pic_folder[1024]; // the screensaver's folder ("": the Pictures folder)
     // [msx]
+    bool   usb_off;          // PicoTube's USB cable not looked for (usb_cable = off)
     bool   msx_link;         // the MSX link: PicoAmp on the MSX plays what this PC plays (msxlink.c)
     int    msx_port;
     int    msx_kbps;         // the stream's MP3 bitrate

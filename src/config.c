@@ -126,6 +126,7 @@ void config_load(void)
         else if (!u_stricmp(k, "pictures_shuffle")) cfg.pic_shuffle = yes(v);
         else if (!u_stricmp(k, "pictures")) u_copy(cfg.pic_folder, sizeof cfg.pic_folder, v);
         else if (!u_stricmp(k, "msx_link")) cfg.msx_link = yes(v);
+        else if (!u_stricmp(k, "usb_cable")) cfg.usb_off = !yes(v);
         else if (!u_stricmp(k, "msx_port")) cfg.msx_port = atoi(v);
         else if (!u_stricmp(k, "msx_kbps")) cfg.msx_kbps = atoi(v);
         else if (!u_stricmp(k, "sonos_ip")) u_copy(cfg.sonos_ip, sizeof cfg.sonos_ip, v);
@@ -133,10 +134,22 @@ void config_load(void)
         else if (!u_stricmp(k, "usdb_user")) u_copy(cfg.usdb_user, sizeof cfg.usdb_user, v);
         else if (!u_stricmp(k, "karaoke")) u_copy(cfg.sing_dir, sizeof cfg.sing_dir, v);
         else if (!u_stricmp(k, "usdb_pass")) u_copy(cfg.usdb_pass, sizeof cfg.usdb_pass, v);
+        else if (!u_stricmp(k, "movies")) u_copy(cfg.movie_dir, sizeof cfg.movie_dir, v);
+        else if (!u_stricmp(k, "movie_mode")) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, v);
+        else if (!u_stricmp(k, "movie_bright")) cfg.movie_bright = atoi(v);
+        else if (!u_stricmp(k, "movie_sound")) cfg.movie_kbps = atoi(v);   // (the old movie_kbps: 128 too often, now 96)
+        else if (!u_stricmp(k, "movie_mp3")) cfg.movie_mp3 = yes(v);
+        else if (!u_stricmp(k, "movie_send")) cfg.movie_send = yes(v);
+        else if (!u_stricmp(k, "movie_borders")) cfg.movie_keep_borders = !u_stricmp(v, "keep");
+        else if (!u_stricmp(k, "movie_wifi")) cfg.movie_wifi = !u_stricmp(v, "off") ? -1 : atoi(v);
     }
     free(text);
     if (cfg.msx_port < 1 || cfg.msx_port > 65535) cfg.msx_port = 8765;
     if (cfg.msx_kbps != 128 && cfg.msx_kbps != 192 && cfg.msx_kbps != 112 && cfg.msx_kbps != 96) cfg.msx_kbps = 160;
+    if (strcmp(cfg.movie_mode, "s5") && strcmp(cfg.movie_mode, "s5l")) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, "s8");
+    if (cfg.movie_bright < -2 || cfg.movie_bright > 3) cfg.movie_bright = 0;
+    if (cfg.movie_kbps != 128 && cfg.movie_kbps != 64) cfg.movie_kbps = 96;
+    if (cfg.movie_wifi != -1 && cfg.movie_wifi != 48) cfg.movie_wifi = 64;
     if (cfg.volume < 0) cfg.volume = 0;
     if (cfg.volume > 100) cfg.volume = 100;
     if (cfg.win_w < 256 || cfg.win_h < 192) { cfg.win_w = 768; cfg.win_h = 576; }
@@ -218,8 +231,8 @@ void config_save(void)
             "[msx]\r\n"
             "; the MSX link (K): PicoAmp on the MSX plays what this PC plays, at http://<this PC>:<port>/stream.mp3;\r\n"
             "; kbps: the stream's MP3 bitrate (128, 160, 192)\r\n"
-            "msx_link = %s\r\nmsx_port = %d\r\nmsx_kbps = %d\r\n",
-            cfg.msx_link ? "on" : "off", cfg.msx_port, cfg.msx_kbps);
+            "msx_link = %s\r\nmsx_port = %d\r\nmsx_kbps = %d\r\nusb_cable = %s\r\n",
+            cfg.msx_link ? "on" : "off", cfg.msx_port, cfg.msx_kbps, cfg.usb_off ? "off" : "on");
     if (n > 0 && (size_t)n < sizeof buf)
         n += snprintf(buf + n, sizeof buf - (size_t)n,
             "[sonos]\r\n"
@@ -230,7 +243,17 @@ void config_save(void)
             "; PicoSing on the MSX finds songs on usdb.animux.de; when its WiFi cannot reach it, this PC\r\n"
             "; fetches them for it, with the MSX's account, or with this one when the MSX has none;\r\n"
             "; karaoke: PicoSing's songs on this PC, the MSX's PC folders (empty: the music folder)\r\n"
-            "usdb_user = %s\r\nusdb_pass = %s\r\nkaraoke = %s\r\n",
-            cfg.sonos_ip, cfg.sonos_bars ? "on" : "off", cfg.usdb_user, cfg.usdb_pass, cfg.sing_dir);
+            "usdb_user = %s\r\nusdb_pass = %s\r\nkaraoke = %s\r\n"
+            "\r\n[picotube]\r\n"
+            "; movies: where the movie window (V) saves converted movies (empty: Videos\\PicoTube);\r\n"
+            "; movie_mode: s8, s5 or s5l; movie_bright: -2 .. 3; movie_sound: the sound in the movie, kbit/s (96; 128 can crack over WiFi; 64);\r\n"
+            "; movie_mp3: also NAME.MP3, the sound alone; movie_wifi: at most so many KB a second, pictures\r\n"
+            "; and sound (64; 48 for a weak WiFi; off: no limit, for the card only); movie_send: each new movie\r\n"
+            "; into the card's list without asking; movie_borders: cut (black borders in a video, e.g. a 4:3 film in\r\n"
+            "; 16:9, cut away first: it fills more of the MSX's box) or keep\r\n"
+            "movies = %s\r\nmovie_mode = %s\r\nmovie_bright = %d\r\nmovie_sound = %d\r\nmovie_mp3 = %s\r\nmovie_wifi = %s\r\nmovie_send = %s\r\nmovie_borders = %s\r\n",
+            cfg.sonos_ip, cfg.sonos_bars ? "on" : "off", cfg.usdb_user, cfg.usdb_pass, cfg.sing_dir,
+            cfg.movie_dir, cfg.movie_mode, cfg.movie_bright, cfg.movie_kbps, cfg.movie_mp3 ? "on" : "off",
+            cfg.movie_wifi == -1 ? "off" : cfg.movie_wifi == 48 ? "48" : "64", cfg.movie_send ? "on" : "off", cfg.movie_keep_borders ? "keep" : "cut");
     if (n > 0 && (size_t)n < sizeof buf) sys_write_file(ini_path(), buf, (size_t)n);
 }

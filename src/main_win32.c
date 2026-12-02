@@ -83,6 +83,8 @@ void plat_open_folder(const char *path)
     free(w);
 }
 
+HWND plat_main_window(void) { return hwnd; }
+bool moviewin_message(MSG *msg);
 void plat_quit(void) { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
 void plat_minimize(void) { ShowWindow(hwnd, SW_MINIMIZE); }
 
@@ -671,6 +673,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT) { running = false; break; }
+            if (moviewin_message(&msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

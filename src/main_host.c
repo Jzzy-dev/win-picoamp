@@ -16,6 +16,7 @@
 #include "cover.h"
 #include "picture.h"
 
+void plat_movie_window(void) { printf("movie window\n"); fflush(stdout); }
 void plat_open_folder(const char *path) { printf("open folder: %s\n", path); }
 // (the test build: says what it would open; "spotify:" is not there, as on a PC without the app)
 bool plat_open_url(const char *url) { printf("open url: %s\n", url); fflush(stdout); return strncmp(url, "spotify:", 8) != 0; }
