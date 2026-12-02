@@ -17,6 +17,7 @@ net_conn   *net_get(const char *url, const char *extra_headers, int *status,
                     char *err, size_t errlen, volatile bool *abort);
 const char *net_header(net_conn *c, const char *name);   // NULL: not there
 const char *net_final_url(net_conn *c);
+const char *net_head(net_conn *c);              // the reply's header lines ("name: value\r\n" ...)
 bool        net_is_tls(net_conn *c);
 // any request: method "GET" or "POST" (body: a form, application/x-www-form-urlencoded).
 // cookies (may be NULL): a jar, "a=1; b=2" (size bytes): sent along, and each reply's

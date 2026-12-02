@@ -2,12 +2,15 @@
 // ESP-01 would (the UNAPI ESP8266 firmware's requests), with its own network.
 //
 // The cartridge (PicoTube 1.7) is a USB serial port (VID 2E8A, PID 000A). When
-// the port is opened it says "PICOTUBE USB 1" twice a second; the answer
+// the port is opened it says "PICOTUBE USB 1" (PicoAmp for MSX: "PICOAMP USB 1") twice a second; the answer
 // "VESP 1" makes it send its ESP requests here instead of to its ESP:
 //   request   [fn] [len MSB] [len LSB] [payload]
 //   response  [fn] [rc] [len MSB] [len LSB] [payload]   (payload only if rc = 0)
 // TCP: up to 4 connections (1-4), UDP one (SSDP for the media servers).
-// No TLS (PicoTube asks for plain HTTP only).
+// TLS (PicoAmp for MSX: lyrics, markets, news ... over https): the ESP would encrypt
+// what the cartridge sends; here the cartridge's plain HTTP request on such a
+// connection is made by this PC's HTTPS client instead (net.c: WinHTTP), in a thread
+// of its own, and its reply (status, headers, body) is what the cartridge receives.
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -41,6 +44,7 @@ typedef int sock_t;
 #include <string.h>
 #include "vesp.h"
 #include "sys.h"
+#include "net.h"
 
 #define FN_NETSTATE 3
 #define FN_UDPOPEN  8
@@ -186,7 +190,20 @@ static bool ser_write(ser_t f, const uint8_t *p, int n)
 #endif
 
 // ---------------------------------------------------------------- the network
-typedef struct { sock_t s; bool used, closed; } tcp_t;
+// an https connection: the cartridge's request, then the reply from this PC's client
+typedef struct
+{
+    char host[256];
+    int port;
+    char *req;                      // what the cartridge sent (a request, perhaps a body)
+    size_t req_n;
+    bool started;
+    sys_mutex *mx;
+    uint8_t *out;                   // the reply, waiting for TCP_RCV
+    size_t out_n, out_cap;
+    volatile bool done, stop, gone; // (done: all there; gone: the connection was closed, the thread frees it)
+} tls_t;
+typedef struct { sock_t s; bool used, closed; tls_t *tls; } tcp_t;
 static tcp_t tcp[5];
 static sock_t udp = BAD_SOCK;
 
@@ -232,9 +249,172 @@ static bool peer_closed(tcp_t *c)
     return c->closed;
 }
 
+// ---- https (see the top)
+static bool tls_as_http(void) { return getenv("PICOAMP_VESP_TLS_AS_HTTP") != NULL; }    // (tests: http instead)
+
+static void tls_free(tls_t *t)
+{
+    if (t->mx) sys_mutex_free(t->mx);
+    free(t->req);
+    free(t->out);
+    free(t);
+}
+
+static void tls_put(tls_t *t, const void *p, size_t n)
+{
+    sys_lock(t->mx);
+    if (t->out_n + n > t->out_cap)
+    {
+        size_t c = t->out_cap ? t->out_cap : 16384;
+        while (c < t->out_n + n) c *= 2;
+        uint8_t *o = realloc(t->out, c);
+        if (o) { t->out = o; t->out_cap = c; }
+    }
+    if (t->out_n + n <= t->out_cap) { memcpy(t->out + t->out_n, p, n); t->out_n += n; }
+    sys_unlock(t->mx);
+}
+
+static int tls_main(void *arg)
+{
+    tls_t *t = arg;
+    // the request line, its headers (Host, Connection and the length are the client's)
+    char *q = t->req, *eol = strstr(q, "\r\n");
+    char method[16] = "GET", path[2048] = "/";
+    if (eol) sscanf(q, "%15s %2047s", method, path);
+    char *hdr_end = strstr(q, "\r\n\r\n");
+    size_t extra_cap = hdr_end ? (size_t)(hdr_end - q) + 4 : 4;
+    char *extra = calloc(1, extra_cap + 1);
+    for (char *l = eol ? eol + 2 : NULL; l && hdr_end && l < hdr_end + 2;)
+    {
+        char *e = strstr(l, "\r\n");
+        if (!e || e > hdr_end) break;
+        size_t n = (size_t)(e - l);
+        if (n && strncasecmp(l, "Host:", 5) && strncasecmp(l, "Connection:", 11) && strncasecmp(l, "Content-Length:", 15) &&
+            strncasecmp(l, "Accept-Encoding:", 16))
+        {
+            if (extra[0]) strcat(extra, "\r\n");
+            strncat(extra, l, n);
+        }
+        l = e + 2;
+    }
+    const char *body = hdr_end ? hdr_end + 4 : NULL;
+    size_t body_n = body ? t->req_n - (size_t)(body - q) : 0;
+    char url[2400];
+    snprintf(url, sizeof url, "%s://%s:%d%s", tls_as_http() ? "http" : "https", t->host, t->port, path);
+    int st = 0;
+    char err[200];
+    net_conn *c = net_request(method, url, extra, body_n ? body : NULL, body_n, NULL, 0, &st, err, sizeof err, &t->stop);
+    free(extra);
+    if (c && st)
+    {
+        // the reply as the server would have sent it (the client undid any chunks)
+        char line[64];
+        int k = snprintf(line, sizeof line, "HTTP/1.0 %d %s\r\n", st, st == 200 ? "OK" : "Reply");
+        tls_put(t, line, (size_t)k);
+        for (const char *h = net_head(c); *h;)
+        {
+            const char *e = strstr(h, "\r\n");
+            size_t n = e ? (size_t)(e - h) : strlen(h);
+            if (n && strncasecmp(h, "Transfer-Encoding:", 18) && strncasecmp(h, "Connection:", 11))
+            {
+                tls_put(t, h, n);
+                tls_put(t, "\r\n", 2);
+            }
+            h = e ? e + 2 : h + n;
+        }
+        tls_put(t, "\r\n", 2);
+        static char buf[16384];
+        long got;
+        while (!t->stop && (got = net_read(c, buf, sizeof buf)) > 0)
+        {
+            tls_put(t, buf, (size_t)got);
+            // (a stream: at most 512 KB waiting)
+            while (!t->stop)
+            {
+                sys_lock(t->mx);
+                size_t w = t->out_n;
+                sys_unlock(t->mx);
+                if (w < 512 * 1024) break;
+                sys_sleep_ms(20);
+            }
+        }
+    }
+    if (c) net_close(c);
+    t->done = true;
+    // the connection closed meanwhile: its tls is ours to free
+    sys_lock(t->mx);
+    bool gone = t->gone;
+    sys_unlock(t->mx);
+    if (gone) tls_free(t);
+    return 0;
+}
+
+// the cartridge sent bytes on an https connection: the request, once it is all there
+static void tls_send(tls_t *t, const uint8_t *p, size_t n)
+{
+    if (t->started) return;
+    char *r = realloc(t->req, t->req_n + n + 1);
+    if (!r) return;
+    t->req = r;
+    memcpy(t->req + t->req_n, p, n);
+    t->req_n += n;
+    t->req[t->req_n] = 0;
+    char *he = strstr(t->req, "\r\n\r\n");
+    if (!he) return;
+    size_t need = (size_t)(he - t->req) + 4;
+    const char *cl = NULL;
+    for (char *l = t->req; l && l < he; l = strstr(l, "\r\n") ? strstr(l, "\r\n") + 2 : NULL)
+        if (!strncasecmp(l, "Content-Length:", 15)) { cl = l + 15; break; }
+    if (cl) need += (size_t)atol(cl);
+    if (t->req_n < need) return;
+    t->started = true;
+    sys_thread *th = sys_thread_start(tls_main, t);
+    if (th) sys_thread_detach(th);
+    else t->done = true;
+}
+
+// take up to n reply bytes; -1: no more (all taken, the reply's end)
+static long tls_take(tls_t *t, uint8_t *p, size_t n)
+{
+    sys_lock(t->mx);
+    size_t k = t->out_n < n ? t->out_n : n;
+    memcpy(p, t->out, k);
+    memmove(t->out, t->out + k, t->out_n - k);
+    t->out_n -= k;
+    bool end = !k && t->done;
+    sys_unlock(t->mx);
+    return end ? -1 : (long)k;
+}
+
+static size_t tls_avail(tls_t *t)
+{
+    sys_lock(t->mx);
+    size_t n = t->out_n;
+    sys_unlock(t->mx);
+    return n;
+}
+
+static void tls_close(tls_t *t)
+{
+    if (!t) return;
+    t->stop = true;
+    sys_lock(t->mx);
+    bool free_now = !t->started || t->done;
+    t->gone = true;
+    sys_unlock(t->mx);
+    if (free_now) tls_free(t);
+}
+
+static void tcp_close(int cn)
+{
+    if (tcp[cn].tls) { tls_close(tcp[cn].tls); tcp[cn].tls = NULL; }
+    else sock_close(tcp[cn].s);
+    tcp[cn].used = false;
+}
+
 static void close_all(void)
 {
-    for (int i = 1; i <= 4; i++) if (tcp[i].used) { sock_close(tcp[i].s); tcp[i].used = false; }
+    for (int i = 1; i <= 4; i++) if (tcp[i].used) tcp_close(i);
     if (udp != BAD_SOCK) { sock_close(udp); udp = BAD_SOCK; }
 }
 
@@ -308,10 +488,25 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
     {
         // [ip 4][remote port 2][local port 2][timeout 2][flags] (flags 4: TLS, not here)
         if (len < 11) return reply(f, fn, 1, NULL, 0);
-        if (a[10] & 0x04) return reply(f, fn, 3, NULL, 0);
         int cn = 0;
         for (int i = 1; i <= 4; i++) if (!tcp[i].used) { cn = i; break; }
         if (!cn) return reply(f, fn, 9, NULL, 0);
+        if (a[10] & 0x04)
+        {
+            // TLS: [host name] after the 11 bytes; the request is made over https here
+            tls_t *t = calloc(1, sizeof *t);
+            if (!t || len < 12) { free(t); return reply(f, fn, 3, NULL, 0); }
+            size_t hn = len - 11 < sizeof t->host - 1 ? len - 11 : sizeof t->host - 1;
+            memcpy(t->host, a + 11, hn);
+            t->host[hn] = 0;
+            t->port = a[4] | a[5] << 8;
+            t->mx = sys_mutex_new();
+            tcp[cn].tls = t;
+            tcp[cn].used = true;
+            tcp[cn].closed = false;
+            uint8_t c8 = (uint8_t)cn;
+            return reply(f, fn, 0, &c8, 1);
+        }
         struct sockaddr_in sa;
         memset(&sa, 0, sizeof sa);
         sa.sin_family = AF_INET;
@@ -340,8 +535,7 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
     {
         int cn = len ? a[0] : 0;
         if (cn < 1 || cn > 4 || !tcp[cn].used) return reply(f, fn, 11, NULL, 0);
-        sock_close(tcp[cn].s);
-        tcp[cn].used = false;
+        tcp_close(cn);
         return reply(f, fn, 0, NULL, 0);
     }
     case FN_TCPSEND:
@@ -350,6 +544,7 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
         if (cn < 1 || cn > 4 || !tcp[cn].used || len < 2) return reply(f, fn, 11, NULL, 0);
         const uint8_t *p = a + 2;
         size_t n = len - 2;
+        if (tcp[cn].tls) { tls_send(tcp[cn].tls, p, n); return reply(f, fn, 0, NULL, 0); }
         uint32_t t0 = sys_millis();
         while (n)
         {
@@ -368,6 +563,12 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
         size_t want = (size_t)(a[1] | a[2] << 8);
         if (want > 8192) want = 8192;
         uint8_t b[2 + 8192] = { 0, 0 };
+        if (tcp[cn].tls)
+        {
+            long k = tls_take(tcp[cn].tls, b + 2, want);
+            if (k < 0) { tcp[cn].closed = true; return reply(f, fn, 11, NULL, 0); }
+            return reply(f, fn, 0, b, 2 + (size_t)k);
+        }
         int k = recv(tcp[cn].s, (char *)b + 2, (int)want, 0);
         if (k > 0) return reply(f, fn, 0, b, 2 + (size_t)k);
         if (k == 0 || !would_block()) { tcp[cn].closed = true; return reply(f, fn, 11, NULL, 0); }
@@ -378,8 +579,9 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
         int cn = len ? a[0] : 0;
         if (cn < 1 || cn > 4 || !tcp[cn].used) return reply(f, fn, 11, NULL, 0);
         uint8_t r[16] = { 0 };
-        size_t n = avail(tcp[cn].s);
-        r[1] = (!n && peer_closed(&tcp[cn])) ? 7 : 4;    // (7: the other side closed)
+        size_t n = tcp[cn].tls ? tls_avail(tcp[cn].tls) : avail(tcp[cn].s);
+        bool shut = tcp[cn].tls ? (!n && tcp[cn].tls->done) : (!n && peer_closed(&tcp[cn]));
+        r[1] = shut ? 7 : 4;                               // (7: the other side closed)
         r[2] = (uint8_t)(n > 0xFFFF ? 0xFF : n);
         r[3] = (uint8_t)((n > 0xFFFF ? 0xFFFF : n) >> 8);
         return reply(f, fn, 0, r, 16);
@@ -459,7 +661,7 @@ static void serve(ser_t f, const char *name)
         if (k < 0) return;
         for (int i = 0; i < k && !hello; i++)
         {
-            if (b[i] == '\n' || b[i] == '\r') { line[ln] = 0; if (!strcmp(line, "PICOTUBE USB 1")) hello = true; ln = 0; }
+            if (b[i] == '\n' || b[i] == '\r') { line[ln] = 0; if (!strcmp(line, "PICOTUBE USB 1") || !strcmp(line, "PICOAMP USB 1")) hello = true; ln = 0; }
             else if (ln < (int)sizeof line - 1) line[ln++] = (char)b[i];
         }
     }

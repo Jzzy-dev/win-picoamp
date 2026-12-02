@@ -50,6 +50,7 @@ sys_mutex *sys_mutex_new(void)
     InitializeCriticalSection(&m->cs);
     return m;
 }
+void sys_mutex_free(sys_mutex *m) { if (m) { DeleteCriticalSection(&m->cs); free(m); } }
 void sys_lock(sys_mutex *m)   { EnterCriticalSection(&m->cs); }
 void sys_unlock(sys_mutex *m) { LeaveCriticalSection(&m->cs); }
 void sys_sleep_ms(unsigned ms) { Sleep(ms); }
@@ -320,6 +321,7 @@ sys_mutex *sys_mutex_new(void)
     pthread_mutex_init(&m->m, NULL);
     return m;
 }
+void sys_mutex_free(sys_mutex *m) { if (m) { pthread_mutex_destroy(&m->m); free(m); } }
 void sys_lock(sys_mutex *m)   { pthread_mutex_lock(&m->m); }
 void sys_unlock(sys_mutex *m) { pthread_mutex_unlock(&m->m); }
 void sys_sleep_ms(unsigned ms) { usleep(ms * 1000u); }
