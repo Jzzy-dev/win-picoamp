@@ -28,6 +28,9 @@ typedef int sock_t;
 #define sock_close close
 #endif
 #include <stdio.h>
+#include <stdarg.h>
+#include <time.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #define MA_NO_ENCODING
@@ -49,11 +52,14 @@ typedef int sock_t;
 #include "tjpgd.h"
 #include "lyrics.h"
 #include "sonos.h"
+#include <ctype.h>
 #include "net.h"
+#include "picture.h"
 #include "config.h"
 #include "vstream.h"
 #include "vcap.h"
 #include "ptvconv.h"
+#include "proc.h"
 #include "ptvwrite.h"
 
 #define RATE        44100
@@ -1504,6 +1510,540 @@ static int name_cmp(const void *a, const void *b)
 }
 static const char *movie_root(void) { return cfg.movie_dir[0] ? cfg.movie_dir : ptvconv_default_dir(); }
 
+// ---- previews (yt/get with p=1): made in the movie folder's History, of which only the
+// last HISTORY are kept; PicoTube's G keeps one (moved up into the movie folder)
+#define HISTORY 5
+#ifdef _WIN32
+#define SLASH_S "\\"
+#define SLASH_C '\\'
+#else
+#define SLASH_S "/"
+#define SLASH_C '/'
+#endif
+
+// (the converter joins with '/' also on Windows: "...\\PicoTube\\History/NAME.PTV")
+static void norm_path(char *p)
+{
+#ifdef _WIN32
+    for (; *p; p++) if (*p == '/') *p = '\\';
+#else
+    (void)p;
+#endif
+}
+
+static const char *base_of(const char *p)
+{
+    const char *a = strrchr(p, '/'), *b = strrchr(p, '\\');
+    const char *c = a > b ? a : b;
+    return c ? c + 1 : p;
+}
+
+// a short log of History's doings (keeps, moves, deletes; Windows' error when one fails)
+static void hlog(const char *fmt, ...);
+// G: the previews to keep (by their YouTube id). Moved into the movie folder once no
+// stream reads them (stopped, at their end, another started) and they are made; Windows
+// may hold a file a moment (a reader, the virus scanner): then again half a second later
+#define PENDS 16
+static char pend[PENDS][32];
+static int  pend_n;
+static volatile int streams;            // yt/file streams now
+static volatile uint32_t stream_end;    // when the last one ended (sys_millis)
+static char kept_id[32], kept_nm[400];  // the last moved: its id, its name now
+
+static void history_dir(char *out, size_t n) { full_path(out, n, movie_root(), "History"); }
+
+static unsigned long last_err(void)
+{
+#ifdef _WIN32
+    return (unsigned long)GetLastError();
+#else
+    return (unsigned long)errno;
+#endif
+}
+
+// History\keep.log (at most some 64 KB: then it starts again)
+static void hlog(const char *fmt, ...)
+{
+    char h[1100], lp[1200], line[1500];
+    history_dir(h, sizeof h);
+    snprintf(lp, sizeof lp, "%s" SLASH_S "keep.log", h);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    time_t t = time(NULL);
+    struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    FILE *f = sys_fopen(lp, "ab");
+    if (!f) return;
+    if (ftell(f) > 65536) { fclose(f); f = sys_fopen(lp, "wb"); if (!f) return; }
+    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d %s\r\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, line);
+    fclose(f);
+}
+
+// History\index.txt: "ID TAB PATH" a line: which file a YouTube video's preview (or, once
+// kept, its movie) is, so PicoTube's history plays it again without making it again
+static void idx_path(char *out, size_t n) { char h[1100]; history_dir(h, sizeof h); snprintf(out, n, "%s" SLASH_S "index.txt", h); }
+
+static bool idx_lookup(const char *id, char *path, size_t n)
+{
+    char ip[1200];
+    idx_path(ip, sizeof ip);
+    char *t = sys_read_file(ip, NULL);
+    bool got = false;
+    for (char *l = t; l && *l && !got; )
+    {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        char *tab = strchr(l, '\t');
+        if (tab && (size_t)(tab - l) == strlen(id) && !strncmp(l, id, strlen(id)))
+        {
+            char *r = strchr(tab + 1, '\r');
+            if (r) *r = 0;
+            norm_path(tab + 1);
+            if (sys_file_exists(tab + 1)) { snprintf(path, n, "%s", tab + 1); got = true; }
+        }
+        l = e ? e + 1 : l + strlen(l);
+    }
+    free(t);
+    return got;
+}
+
+// id's line set to path (path "": dropped); lines of files that are gone go too
+static void idx_set(const char *id, const char *path_in)
+{
+    char path[1200];
+    snprintf(path, sizeof path, "%s", path_in);
+    norm_path(path);
+    char ip[1200];
+    idx_path(ip, sizeof ip);
+    char *t = sys_read_file(ip, NULL);
+    outbuf o = { 0 };
+    int lines = 0;
+    if (path[0]) { char l[1300]; int k = snprintf(l, sizeof l, "%s\t%s\n", id, path); if (k > 0 && k < (int)sizeof l) { ob_add(&o, l, (size_t)k); lines++; } }
+    for (char *l = t; l && *l; )
+    {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        char *tab = strchr(l, '\t');
+        bool mine = tab && (size_t)(tab - l) == strlen(id) && !strncmp(l, id, strlen(id));
+        if (tab && !mine && sys_file_exists(tab + 1) && lines < 300) { ob_add(&o, l, strlen(l)); ob_add(&o, "\n", 1); lines++; }
+        l = e ? e + 1 : l + strlen(l);
+    }
+    free(t);
+    sys_write_file(ip, o.b ? o.b : "", o.len);
+    free(o.b);
+}
+
+// the id whose file is path (for a keep by path)
+static bool idx_id_of(const char *path_in, char *id, size_t n)
+{
+    char path[1200];
+    snprintf(path, sizeof path, "%s", path_in);
+    norm_path(path);
+    char ip[1200];
+    idx_path(ip, sizeof ip);
+    char *t = sys_read_file(ip, NULL);
+    bool got = false;
+    for (char *l = t; l && *l && !got; )
+    {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        char *tab = strchr(l, '\t');
+        char *cr = tab ? strchr(tab + 1, '\r') : NULL;
+        if (cr) *cr = 0;
+        if (tab) norm_path(tab + 1);
+        if (tab && !strcmp(tab + 1, path) && (size_t)(tab - l) < n) { memcpy(id, l, (size_t)(tab - l)); id[tab - l] = 0; got = true; }
+        l = e ? e + 1 : l + strlen(l);
+    }
+    free(t);
+    return got;
+}
+
+static bool in_history(const char *full_in)
+{
+    char h[1100], full[1200];
+    snprintf(full, sizeof full, "%s", full_in);
+    norm_path(full);
+    history_dir(h, sizeof h);
+    size_t l = strlen(h);
+    return !strncmp(full, h, l) && (full[l] == '\\' || full[l] == '/');
+}
+
+// History's oldest go (for good: they were only previews) until room is left for a new one
+static void history_prune(const char *busy_part, int keep)
+{
+    char h[1100];
+    history_dir(h, sizeof h);
+    for (;;)
+    {
+        sys_dirent *d = NULL;
+        int n = 0, count = 0, old = -1;
+        int64_t old_t = 0;
+        char fp[2600], old_p[2600] = "";
+        if (!sys_list_dir(h, &d, &n)) return;
+        for (int i = 0; i < n; i++)
+        {
+            const char *dot = strrchr(d[i].name, '.');
+            if (d[i].is_dir || !dot || u_stricmp(dot, ".ptv")) continue;
+            snprintf(fp, sizeof fp, "%s" SLASH_S "%s", h, d[i].name);
+            if (busy_part && !strcmp(fp, busy_part)) continue;
+            {
+                // (one G kept, not yet moved: not this one)
+                char fid[40];
+                bool kept = false;
+                if (idx_id_of(fp, fid, sizeof fid)) for (int k = 0; k < pend_n; k++) if (!strcmp(pend[k], fid)) kept = true;
+                if (kept) continue;
+            }
+            count++;
+            int64_t t = sys_file_time(fp);
+            if (old < 0 || t < old_t) { old = i; old_t = t; snprintf(old_p, sizeof old_p, "%s", fp); }
+        }
+        sys_free_dir(d, n);
+        if (count <= keep || !old_p[0]) return;
+        if (!sys_delete(old_p)) { hlog("cannot delete %s (error %lu)", old_p, last_err()); return; }
+        hlog("deleted (more than %d): %s", HISTORY, old_p);
+        char gid[40];
+        if (idx_id_of(old_p, gid, sizeof gid)) idx_set(gid, "");
+    }
+}
+
+// a movie from History into the movie folder ("NAME (2).PTV" when NAME.PTV is there);
+// out: its new name
+static bool history_keep(const char *full_in, char *out, size_t n)
+{
+    char full[1200];
+    snprintf(full, sizeof full, "%s", full_in);
+    norm_path(full);
+    const char *b = base_of(full);
+    char base[400], to[2600];
+    snprintf(base, sizeof base, "%s", b);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = 0;
+    snprintf(to, sizeof to, "%s" SLASH_S "%s.PTV", movie_root(), base);
+    for (int k = 2; sys_file_exists(to) && k < 100; k++) snprintf(to, sizeof to, "%s" SLASH_S "%s (%d).PTV", movie_root(), base, k);
+    if (!proc_rename(full, to))
+    {
+        hlog("cannot move %s -> %s (error %lu)", full, to, last_err());
+        // (Windows may have copied it and then not been allowed to delete the original)
+        if (sys_file_exists(to)) { if (sys_delete(full)) goto moved; sys_delete(to); }
+        return false;
+    }
+moved:;
+    char kid[40];
+    if (idx_id_of(full, kid, sizeof kid)) idx_set(kid, to);
+    ptv_state st;
+    ptvconv_state(&st);
+    norm_path(st.ptv);
+    if (!strcmp(st.ptv, full)) ptvconv_moved(to);      // (it may still be playing: yt/file follows it)
+    snprintf(out, n, "%s", base_of(to));
+    hlog("kept: %s -> %s", full, to);
+    return true;
+}
+
+// a G while it was made: now that it is made
+static char indexed[32];
+static sys_mutex *keep_mx;              // (requests come on their own threads)
+static void keep_tick_locked(void);
+static void keep_tick(void)
+{
+    if (keep_mx) sys_lock(keep_mx);
+    keep_tick_locked();
+    if (keep_mx) sys_unlock(keep_mx);
+}
+
+static void pend_add(const char *id)
+{
+    for (int i = 0; i < pend_n; i++) if (!strcmp(pend[i], id)) return;
+    if (pend_n == PENDS) { memmove(pend[0], pend[1], sizeof pend[0] * (PENDS - 1)); pend_n--; }
+    snprintf(pend[pend_n++], sizeof pend[0], "%s", id);
+}
+
+static bool pend_has(const char *id)
+{
+    for (int i = 0; i < pend_n; i++) if (!strcmp(pend[i], id)) return true;
+    return false;
+}
+
+static void pend_drop(int i) { memmove(pend[i], pend[i + 1], sizeof pend[0] * (size_t)(pend_n - i - 1)); pend_n--; }
+
+// the file of a YouTube id now: the one made (or being made) last, else the index's
+static bool id_file(const char *id, const ptv_state *st, char *path, size_t n)
+{
+    if (!strcmp(st->id, id) && st->ptv[0] && st->phase == PTV_DONE) { snprintf(path, n, "%s", st->ptv); norm_path(path); return true; }
+    return idx_lookup(id, path, n);
+}
+
+static void keep_tick_locked(void)
+{
+    ptv_state st;
+    ptvconv_state(&st);
+    // a preview made: in the index (once)
+    if (st.phase == PTV_DONE && st.preview && st.id[0] && strcmp(indexed, st.id) && st.ptv[0])
+    {
+        char was[1100];
+        char now_p[1100];
+        snprintf(now_p, sizeof now_p, "%s", st.ptv);
+        norm_path(now_p);
+        if (!idx_lookup(st.id, was, sizeof was) || strcmp(was, now_p)) idx_set(st.id, now_p);
+        snprintf(indexed, sizeof indexed, "%s", st.id);
+        if (strcmp(st.msg, "made before"))
+        {
+            hlog("made: %s (%s)", now_p, st.id);
+            history_prune(NULL, HISTORY);   // (the 6th made: the oldest goes now, not at the next)
+        }
+    }
+    for (int i = 0; i < pend_n; )
+    {
+        const char *id = pend[i];
+        bool mine = !strcmp(st.id, id);
+        if (mine && (st.phase == PTV_FAILED || st.phase == PTV_CANCELLED)) { pend_drop(i); continue; }
+        if (mine && st.phase != PTV_DONE) { i++; continue; }                     // (still made)
+        if (streams > 0 || sys_millis() - stream_end < 1500u) { i++; continue; } // (still read)
+        char at[1100], nm[400];
+        if (!id_file(id, &st, at, sizeof at)) { pend_drop(i); continue; }        // (gone)
+        if (!in_history(at)) { pend_drop(i); continue; }                          // (kept already)
+        if (history_keep(at, nm, sizeof nm))
+        {
+            snprintf(kept_id, sizeof kept_id, "%s", id);
+            snprintf(kept_nm, sizeof kept_nm, "%s", nm);
+            pend_drop(i);
+            continue;
+        }
+        i++;                                                                      // (held: again)
+    }
+}
+
+// always while the link is on: G's keeps and the index, whether PicoTube asks or not
+static sys_thread *keep_th;
+static int keep_main(void *arg)
+{
+    (void)arg;
+    while (running) { sys_sleep_ms(500); keep_tick(); }
+    return 0;
+}
+
+// ---- PicoTube's playlists: the movie folder's Playlists (.m3u, .m3u8: VLC's, Winamp's,
+// written by hand). /movies/playlists: "l NAME" a line; /movies/playlist?name=NAME: one
+// of them for PicoTube, a line an entry "t TAB KIND TAB MS TAB REF TAB TITLE" (KIND p: a
+// .PTV in the movie folder, REF its path there with '/'; y: YouTube, REF its id; u: a
+// server's address), then "s N": N lines PicoTube cannot play (other files, other places)
+static bool pl_ext(const char *nm)
+{
+    const char *dot = strrchr(nm, '.');
+    return dot && (!u_stricmp(dot, ".m3u") || !u_stricmp(dot, ".m3u8"));
+}
+
+static bool pl_idc(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'; }
+
+// YouTube's id in a link (watch?v=, youtu.be/, shorts/, embed/, live/), else false
+static bool pl_yt_id(const char *s, char id[16])
+{
+    static const char *const at[] = { "youtube.com/watch?", "youtu.be/", "youtube.com/shorts/", "youtube.com/embed/", "youtube.com/live/", "youtube-nocookie.com/embed/" };
+    for (int k = 0; k < 6; k++)
+    {
+        const char *p = strstr(s, at[k]);
+        if (!p) continue;
+        p += strlen(at[k]);
+        if (k == 0)
+        {
+            const char *v = strstr(p, "v=");
+            while (v && v != p && v[-1] != '?' && v[-1] != '&') v = strstr(v + 1, "v=");
+            if (!v) return false;
+            p = v + 2;
+        }
+        int n = 0;
+        while (n < 11 && pl_idc(p[n])) n++;
+        if (n != 11) return false;
+        memcpy(id, p, 11);
+        id[11] = 0;
+        return true;
+    }
+    return false;
+}
+
+// a path made plain: one kind of slash, no "." or ".." (in place)
+static void pl_canon(char *p)
+{
+    char out[1400];
+    size_t start = 0, o;
+    for (char *q = p; *q; q++) if (*q == '/' || *q == '\\') *q = SLASH_C;
+#ifdef _WIN32
+    if (p[0] && p[1] == ':') start = 2;
+    else if (p[0] == SLASH_C && p[1] == SLASH_C) start = 2;
+#endif
+    if (strlen(p) >= sizeof out) return;
+    memcpy(out, p, start);
+    o = start;
+    bool lead = p[start] == SLASH_C;
+    for (const char *s = p + start; *s; )
+    {
+        if (*s == SLASH_C) { s++; continue; }
+        const char *e = strchr(s, SLASH_C);
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        if (l == 1 && s[0] == '.') { s += l; continue; }
+        if (l == 2 && s[0] == '.' && s[1] == '.')
+        {
+            while (o > start && out[o - 1] != SLASH_C) o--;
+            if (o > start) o--;
+            s += l;
+            continue;
+        }
+        if (o > start || lead) out[o++] = SLASH_C;
+        memcpy(out + o, s, l);
+        o += l;
+        s += l;
+    }
+    out[o] = 0;
+    memcpy(p, out, o + 1);
+}
+
+static bool pl_under(const char *full, const char *root, const char **rel)
+{
+    size_t l = strlen(root);
+    for (size_t i = 0; i < l; i++)
+    {
+        char a = full[i], b = root[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return false;
+    }
+    if (full[l] != SLASH_C) return false;
+    *rel = full + l + 1;
+    return true;
+}
+
+static void movies_playlists(sock_t s, const char *what, const char *path)
+{
+    char dir[1100], root[1100];
+    snprintf(root, sizeof root, "%s", movie_root());
+    pl_canon(root);
+    snprintf(dir, sizeof dir, "%s%cPlaylists", root, SLASH_C);
+    if (!sys_is_dir(dir)) sys_mkdir(dir);
+    sys_dirent *d = NULL;
+    int n = 0;
+    outbuf o = { 0 };
+    char line[1400], name[300] = "";
+    if (!strcmp(what, "playlist")) { query(path, "name", name, sizeof name); pct_decode(name); }
+    bool found = false;
+    if (sys_list_dir(dir, &d, &n))
+    {
+        qsort(d, (size_t)n, sizeof *d, name_cmp);
+        for (int i = 0; i < n; i++)
+        {
+            const char *nm = d[i].name;
+            if (d[i].is_dir || nm[0] == '.' || !pl_ext(nm)) continue;
+            char base[300], t[300];
+            snprintf(base, sizeof base, "%s", nm);
+            *strrchr(base, '.') = 0;
+            if (!name[0])
+            {
+                msx_text(t, sizeof t, base);
+                int k = snprintf(line, sizeof line, "l %s\n", t);
+                if (k > 0 && k < (int)sizeof line) ob_add(&o, line, (size_t)k);
+                continue;
+            }
+            msx_text(t, sizeof t, base);
+            if (found || (u_stricmp(t, name) && u_stricmp(base, name))) continue;
+            found = true;
+            // its lines: #EXTINF:SECONDS,TITLE, then where it is
+            char fp[1500];
+            snprintf(fp, sizeof fp, "%s%c%s", dir, SLASH_C, nm);
+            size_t len = 0;
+            char *txt = sys_read_file(fp, &len);
+            if (!txt) break;
+            char title[300] = "";
+            long secs = -1;
+            int skipped = 0;
+            char *p = txt;
+            if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+            while (*p)
+            {
+                char *e = p;
+                while (*e && *e != '\n' && *e != '\r') e++;
+                char c = *e;
+                *e = 0;
+                char *a = p;
+                while (*a == ' ' || *a == '\t') a++;
+                size_t al = strlen(a);
+                while (al && (a[al - 1] == ' ' || a[al - 1] == '\t')) a[--al] = 0;
+                p = c ? e + 1 : e;
+                if (!*a) continue;
+                if (*a == '#')
+                {
+                    if (!strncmp(a, "#EXTINF:", 8))
+                    {
+                        const char *cm = strchr(a + 8, ',');
+                        secs = strtol(a + 8, NULL, 10);
+                        snprintf(title, sizeof title, "%s", cm ? cm + 1 : "");
+                    }
+                    continue;
+                }
+                char id[16], kind = 0, ref[1100] = "", tt[200], nm2[300] = "";
+                if (!strncmp(a, "pc:", 3)) { kind = 'p'; snprintf(ref, sizeof ref, "%s", a + 3); }
+                else if (!strncmp(a, "http://", 7) || !strncmp(a, "https://", 8))
+                {
+                    if (pl_yt_id(a, id)) { kind = 'y'; snprintf(ref, sizeof ref, "%s", id); }
+                    else if (strlen(a) < 160) { kind = 'u'; snprintf(ref, sizeof ref, "%s", a); }
+                }
+                else
+                {
+                    // a file: file:///C:/..., C:\..., \\SERVER\..., or beside the playlist
+                    char f[1100];
+                    const char *q = a;
+                    if (!strncmp(q, "file://", 7)) { q += 7; if (q[0] == '/' && q[2] == ':') q++; }
+                    snprintf(f, sizeof f, "%s", q);
+                    if (q != a) pct_decode(f);
+                    bool abs = f[0] == '/' || f[0] == '\\' || (f[0] && f[1] == ':');
+                    char full[1300];
+                    if (abs) snprintf(full, sizeof full, "%s", f);
+                    else snprintf(full, sizeof full, "%s%c%s", dir, SLASH_C, f);
+                    pl_canon(full);
+                    const char *rel, *dot = strrchr(full, '.');
+                    if (dot && !u_stricmp(dot, ".ptv") && pl_under(full, root, &rel) && sys_file_exists(full))
+                    {
+                        kind = 'p';
+                        snprintf(ref, sizeof ref, "%s", rel);
+                        for (char *r = ref; *r; r++) if (*r == '\\') *r = '/';
+                        if (secs <= 0)
+                        {
+                            // (its length from the movie)
+                            ptv_info in;
+                            FILE *pf = sys_fopen(full, "rb");
+                            if (pf && ptvw_info(pf, &in)) secs = (long)(in.ms / 1000u);
+                            if (pf) fclose(pf);
+                        }
+                        const char *b = strrchr(full, SLASH_C);
+                        snprintf(nm2, sizeof nm2, "%s", b ? b + 1 : full);
+                        char *d2 = strrchr(nm2, '.');
+                        if (d2) *d2 = 0;
+                    }
+                }
+                if (!kind || strlen(ref) > 160) { skipped++; secs = -1; title[0] = 0; continue; }
+                msx_text(tt, sizeof tt, title[0] ? title : nm2[0] ? nm2 : ref);
+                tt[63] = 0;
+                char rr[200];
+                msx_text(rr, sizeof rr, ref);
+                int k = snprintf(line, sizeof line, "t\t%c\t%ld\t%s\t%s\n", kind, secs > 0 ? secs * 1000 : 0, kind == 'p' ? rr : ref, tt);
+                if (k > 0 && k < (int)sizeof line) ob_add(&o, line, (size_t)k);
+                secs = -1;
+                title[0] = 0;
+            }
+            free(txt);
+            int k = snprintf(line, sizeof line, "s %d\n", skipped);
+            ob_add(&o, line, (size_t)k);
+        }
+        sys_free_dir(d, n);
+    }
+    if (name[0] && !found) { free(o.b); send_text(s, "404 Not Found", "text/plain", "no such playlist\n", 17, NULL); return; }
+    send_text(s, "200 OK", "text/plain; charset=utf-8", o.b ? o.b : "", o.len, NULL);
+    free(o.b);
+}
+
 static void movies_folder(sock_t s, const char *what, const char *path, const char *range)
 {
     char rel[1024] = "", full[2048];
@@ -1511,6 +2051,27 @@ static void movies_folder(sock_t s, const char *what, const char *path, const ch
     pct_decode(rel);
     if (rel[0] && !rel_ok(rel)) { send_text(s, "403 Forbidden", "text/plain", "no\n", 3, NULL); return; }
     full_path(full, sizeof full, movie_root(), rel);
+    keep_tick();
+    if (!strcmp(what, "keep"))
+    {
+        // /movies/keep?path=History/NAME.PTV: one of the previews into the movie folder
+        char b[500], nm[400];
+        int m;
+        if (keep_mx) sys_lock(keep_mx);
+        const char *dot = strrchr(full, '.');
+        if (!dot || u_stricmp(dot, ".ptv") || !in_history(full) || !sys_file_exists(full)) m = snprintf(b, sizeof b, "e ONLY ONE OF THE HISTORY\n");
+        else
+        {
+            ptv_state st;
+            ptvconv_state(&st);
+            if (ptvconv_busy() && !strcmp(st.part, full)) m = snprintf(b, sizeof b, "e IT IS BEING MADE\n");
+            else if (history_keep(full, nm, sizeof nm)) m = snprintf(b, sizeof b, "ok %s\n", nm);
+            else m = snprintf(b, sizeof b, "e IT CANNOT BE MOVED\n");
+        }
+        if (keep_mx) sys_unlock(keep_mx);
+        send_text(s, "200 OK", "text/plain; charset=utf-8", b, (size_t)m, NULL);
+        return;
+    }
     if (!strcmp(what, "file") || !strcmp(what, "delete"))
     {
         const char *dot = strrchr(full, '.');
@@ -1527,6 +2088,7 @@ static void movies_folder(sock_t s, const char *what, const char *path, const ch
     }
     sys_dirent *d = NULL;
     int n = 0;
+    if (!u_stricmp(rel, "History") && !sys_is_dir(full)) sys_mkdir(full);     // (no preview yet: an empty History)
     if (!sys_list_dir(full, &d, &n)) { send_text(s, "404 Not Found", "text/plain", "no such folder\n", 15, NULL); return; }
     qsort(d, (size_t)n, sizeof *d, name_cmp);
     outbuf o = { 0 };
@@ -1536,7 +2098,7 @@ static void movies_folder(sock_t s, const char *what, const char *path, const ch
         char line[600];
         int k;
         if (nm[0] == '.') continue;
-        if (d[i].is_dir) { if (!rel[0] && !u_stricmp(nm, "download")) continue; k = snprintf(line, sizeof line, "d %s\n", nm); }
+        if (d[i].is_dir) { if (!u_stricmp(nm, "download")) continue; k = snprintf(line, sizeof line, "d %s\n", nm); }
         else if (dot && !u_stricmp(dot, ".ptv"))
         {
             char fp[2600];
@@ -1658,7 +2220,20 @@ static const char *yt_phase(int ph)
     }
 }
 
+static void yt_file_send(sock_t s, const char *id, const char *range);
 static void yt_file(sock_t s, const char *id, const char *range)
+{
+    if (keep_mx) sys_lock(keep_mx);
+    streams++;
+    if (keep_mx) sys_unlock(keep_mx);
+    yt_file_send(s, id, range);
+    if (keep_mx) sys_lock(keep_mx);
+    streams--;
+    stream_end = sys_millis();
+    if (keep_mx) sys_unlock(keep_mx);
+}
+
+static void yt_file_send(sock_t s, const char *id, const char *range)
 {
     uint64_t at = 0;
     if (range)
@@ -1676,6 +2251,7 @@ static void yt_file(sock_t s, const char *id, const char *range)
     uint32_t quiet = sys_millis();
     while (bb)
     {
+        keep_tick();
         ptvconv_state(&st);
         if (strcmp(st.id, id)) break;
         bool made = st.phase == PTV_DONE;
@@ -1684,6 +2260,13 @@ static void yt_file(sock_t s, const char *id, const char *range)
         if (path[0])
         {
             FILE *f = sys_fopen(path, "rb");
+            if (!f && made)
+            {
+                // (kept just now: moved; where to is in the state a moment later)
+                sys_sleep_ms(50);
+                ptvconv_state(&st);
+                f = sys_fopen(st.ptv, "rb");
+            }
             if (f)
             {
 #ifdef _WIN32
@@ -1709,8 +2292,112 @@ static void yt_file(sock_t s, const char *id, const char *range)
     free(bb);
 }
 
+// ---- the search results' covers (PicoTube's C): YouTube's thumbnails, w x h in SCREEN 8
+// (GGGRRRBB), cut to fit (16:9), the ones asked lately kept
+#define THUMBS 64
+static struct { char id[24]; int w, h; uint8_t *px; } thumbs[THUMBS];
+static int thumb_next;
+static sys_mutex *thumb_mx;
+
+// RGB -> SCREEN 8 with a little ordered dither (8 levels of red and green, 4 of blue)
+static void thumb_s8(const uint8_t *rgb, int sw, int sh, int w, int h, uint8_t *out)
+{
+    static const int8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    // the source's part that has the picture's shape (w:h), in the middle
+    int cw = sw, ch = sw * h / w;
+    if (ch > sh) { ch = sh; cw = sh * w / h; }
+    int ox = (sw - cw) / 2, oy = (sh - ch) / 2;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            // a box of the source's pixels for each one
+            int x0 = ox + x * cw / w, x1 = ox + (x + 1) * cw / w, y0 = oy + y * ch / h, y1 = oy + (y + 1) * ch / h;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (y1 <= y0) y1 = y0 + 1;
+            int r = 0, g = 0, b = 0, n = 0;
+            for (int yy = y0; yy < y1 && yy < sh; yy++)
+                for (int xx = x0; xx < x1 && xx < sw; xx++) { const uint8_t *p = rgb + (yy * sw + xx) * 3; r += p[0]; g += p[1]; b += p[2]; n++; }
+            if (!n) n = 1;
+            r /= n; g /= n; b /= n;
+            int d = bayer[y & 3][x & 3];
+            int R = (r * 7 * 16 + d * 255) / (255 * 16), G = (g * 7 * 16 + d * 255) / (255 * 16), B = (b * 3 * 16 + d * 255) / (255 * 16);
+            R = R > 7 ? 7 : R; G = G > 7 ? 7 : G; B = B > 3 ? 3 : B;
+            out[y * w + x] = (uint8_t)(G << 5 | R << 2 | B);
+        }
+}
+
+// one cover: from the cache, else fetched and made (NULL: none)
+static const uint8_t *thumb_get(const char *id, int w, int h)
+{
+    for (int i = 0; i < THUMBS; i++)
+        if (thumbs[i].px && thumbs[i].w == w && thumbs[i].h == h && !strcmp(thumbs[i].id, id)) return thumbs[i].px;
+    char url[200], err[100];
+    size_t len = 0;
+    char *body = NULL;
+    const char *test = getenv("PICOAMP_TEST_THUMB");               // (the tests: a picture on disk)
+    if (test) body = sys_read_file(test, &len);
+    else
+    {
+        snprintf(url, sizeof url, "https://i.ytimg.com/vi/%s/mqdefault.jpg", id);
+        body = net_fetch(url, 512 * 1024, &len, err, sizeof err);
+    }
+    if (!body) return NULL;
+    int sw = 0, sh = 0;
+    uint8_t *rgb = pic_decode((const uint8_t *)body, len, w, h, &sw, &sh);
+    free(body);
+    if (!rgb || sw < 1 || sh < 1) { free(rgb); return NULL; }
+    uint8_t *px = malloc((size_t)w * h);
+    if (!px) { free(rgb); return NULL; }
+    thumb_s8(rgb, sw, sh, w, h, px);
+    free(rgb);
+    int k = thumb_next;
+    thumb_next = (thumb_next + 1) % THUMBS;
+    free(thumbs[k].px);
+    snprintf(thumbs[k].id, sizeof thumbs[k].id, "%s", id);
+    thumbs[k].w = w; thumbs[k].h = h; thumbs[k].px = px;
+    return px;
+}
+
+// /movies/yt/thumbs?w=80&h=45&ids=A,B,C: the covers one after the other, w x h bytes each
+// (one not to be had: dark grey), as each is ready
+static void yt_thumbs(sock_t s, const char *path)
+{
+    char v[24], ids[400];
+    query(path, "w", v, sizeof v); int w = atoi(v);
+    query(path, "h", v, sizeof v); int h = atoi(v);
+    query(path, "ids", ids, sizeof ids);
+    pct_decode(ids);
+    if (w < 8 || h < 8 || w > 256 || h > 212 || !ids[0]) { send_text(s, "400 Bad Request", "text/plain", "w h ids\n", 7, NULL); return; }
+    char *list[16];
+    int n = 0;
+    for (char *t = strtok(ids, ","); t && n < 16; t = strtok(NULL, ","))
+    {
+        bool ok = strlen(t) < 24;
+        for (char *c = t; *c && ok; c++) ok = isalnum((unsigned char)*c) || *c == '-' || *c == '_';
+        if (ok) list[n++] = t;
+    }
+    if (!n) { send_text(s, "400 Bad Request", "text/plain", "ids\n", 4, NULL); return; }
+    char hd[200];
+    int k = snprintf(hd, sizeof hd, "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", n * w * h);
+    if (!send_all(s, hd, (size_t)k)) return;
+    uint8_t *grey = malloc((size_t)w * h);
+    if (!grey) return;
+    memset(grey, 0x49, (size_t)w * h);           // (dark grey: G2 R2 B1)
+    for (int i = 0; i < n; i++)
+    {
+        if (thumb_mx) sys_lock(thumb_mx);
+        const uint8_t *px = thumb_get(list[i], w, h);
+        bool ok = send_all(s, px ? (const char *)px : (const char *)grey, (size_t)w * h);
+        if (thumb_mx) sys_unlock(thumb_mx);
+        if (!ok) break;
+    }
+    free(grey);
+}
+
 static void yt_bridge(sock_t s, const char *what, const char *path, const char *range)
 {
+    if (!strcmp(what, "thumbs")) { yt_thumbs(s, path); return; }
+    keep_tick();
     char id[40] = "";
     query(path, "id", id, sizeof id);
     for (char *c = id; *c; c++)
@@ -1768,17 +2455,42 @@ static void yt_bridge(sock_t s, const char *what, const char *path, const char *
         v[0] = 0; query(path, "k", v, sizeof v);
         if (atoi(v) == 64 || atoi(v) == 96 || atoi(v) == 128) j.kbps = atoi(v);
         j.max_kbs = cfg.movie_wifi == 48 ? 48 : 64;   // (it plays over the WiFi: always a limit)
+        v[0] = 0; query(path, "p", v, sizeof v);
+        j.preview = v[0] == '1';
         v[0] = 0; query(path, "r", v, sizeof v);
         if (atoi(v) >= 24 && atoi(v) <= 72) j.max_kbs = atoi(v);
         else if (!strcmp(v, "0")) j.max_kbs = 0;        // (MAX: no limit, e.g. over the USB cable)
         static char last[80];
         char now_[80];
-        snprintf(now_, sizeof now_, "%s %s %d %d %d", id, j.mode, j.bright, j.kbps, j.max_kbs);
+        snprintf(now_, sizeof now_, "%s %s %d %d %d %d", id, j.mode, j.bright, j.kbps, j.max_kbs, j.preview);
+        char before[1100];
+        if (j.preview && !ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id)) && idx_lookup(id, before, sizeof before))
+        {
+            // made before (the last 5 previews, or kept): it plays at once
+            ptv_info in;
+            FILE *pf = sys_fopen(before, "rb");
+            bool got = pf && ptvw_info(pf, &in);
+            if (pf) fclose(pf);
+            char nm[96];
+            snprintf(nm, sizeof nm, "%s", base_of(before));
+            char *dot = strrchr(nm, '.');
+            if (dot) *dot = 0;
+            ptvconv_adopt(id, before, nm, got ? in.ms : 0);
+            snprintf(last, sizeof last, "%s", now_);
+            send_text(s, "200 OK", "text/plain", "ok p\n", 5, NULL);
+            return;
+        }
         if (!ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id) && !strcmp(last, now_)))
         {
             snprintf(last, sizeof last, "%s", now_);
             snprintf(j.src, sizeof j.src, "https://www.youtube.com/watch?v=%s", id);
-            snprintf(j.out_dir, sizeof j.out_dir, "%s", movie_root());
+            if (j.preview)
+            {
+                history_dir(j.out_dir, sizeof j.out_dir);
+                sys_mkdir(j.out_dir);
+                history_prune(NULL, HISTORY - 1);       // (room for the new one)
+            }
+            else snprintf(j.out_dir, sizeof j.out_dir, "%s", movie_root());
             j.fps = 25;
             j.keep_borders = cfg.movie_keep_borders;
             snprintf(j.id, sizeof j.id, "%s", id);
@@ -1786,7 +2498,9 @@ static void yt_bridge(sock_t s, const char *what, const char *path, const char *
             ptvconv_state(&st);
             if (st.phase == PTV_FAILED) { char e[340]; int m = snprintf(e, sizeof e, "e %s\n", st.msg); send_text(s, "200 OK", "text/plain", e, (size_t)m, NULL); return; }
         }
-        send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL);
+        // "ok p": a preview (an older PicoAmp says only "ok": PicoTube tells so)
+        if (j.preview) send_text(s, "200 OK", "text/plain", "ok p\n", 5, NULL);
+        else send_text(s, "200 OK", "text/plain", "ok\n", 3, NULL);
         return;
     }
     if (!strcmp(what, "status"))
@@ -1810,6 +2524,34 @@ static void yt_bridge(sock_t s, const char *what, const char *path, const char *
         return;
     }
     if (!strcmp(what, "file")) { yt_file(s, id, range); return; }
+    // /movies/yt/keep?id=ID: PicoTube's G on the preview that plays: "ok NAME" kept (in the
+    // movie folder now), "later" kept when it is made, "e WHY"
+    if (!strcmp(what, "keep"))
+    {
+        if (keep_mx) sys_lock(keep_mx);
+        ptv_state st;
+        ptvconv_state(&st);
+        char b[500], nm[400];
+        int m;
+        char at[1100];
+        bool making = id[0] && !strcmp(st.id, id) && st.phase != PTV_DONE && st.phase != PTV_FAILED && st.phase != PTV_CANCELLED;
+        bool have = id[0] && id_file(id, &st, at, sizeof at);
+        (void)nm;
+        if (!making && !have) m = snprintf(b, sizeof b, "e NOT ON THE PC ANY MORE: PLAY IT, THEN G\n");
+        else if (have && !in_history(at)) m = snprintf(b, sizeof b, "ok %s\n", base_of(at));
+        else
+        {
+            // kept now if nothing reads it, else when it stops (or is made)
+            pend_add(id);
+            kept_id[0] = 0;
+            keep_tick_locked();
+            if (!pend_has(id) && !strcmp(kept_id, id)) m = snprintf(b, sizeof b, "ok %s\n", kept_nm);
+            else m = snprintf(b, sizeof b, "later\n");
+        }
+        if (keep_mx) sys_unlock(keep_mx);
+        send_text(s, "200 OK", "text/plain; charset=utf-8", b, (size_t)m, NULL);
+        return;
+    }
     send_text(s, "404 Not Found", "text/plain", "?\n", 2, NULL);
 }
 
@@ -1900,7 +2642,8 @@ static int client_main(void *arg)
     else if (!strcmp(p0, "/speed")) speed(s, path);
     else if (!strcmp(p0, "/video/sources")) video_sources(s);
     else if (!strcmp(p0, "/video")) video(s, path);
-    else if (!strncmp(p0, "/movies/yt/", 11) || !strcmp(p0, "/movies/list") || !strcmp(p0, "/movies/file") || !strcmp(p0, "/movies/delete"))
+    else if (!strcmp(p0, "/movies/playlists") || !strcmp(p0, "/movies/playlist")) movies_playlists(s, p0 + 8, path);
+    else if (!strncmp(p0, "/movies/yt/", 11) || !strcmp(p0, "/movies/list") || !strcmp(p0, "/movies/file") || !strcmp(p0, "/movies/delete") || !strcmp(p0, "/movies/keep"))
     {
         char range[96] = "";
         const char *r = strstr(lower, "\nrange:");
@@ -2118,7 +2861,10 @@ bool msxlink_start(int p, int k)
     listeners_seen = -1;
     cover_seen = ~0u;
     running = true;
+    if (!keep_mx) keep_mx = sys_mutex_new();
+    if (!thumb_mx) thumb_mx = sys_mutex_new();
     accept_th = sys_thread_start(accept_main, NULL);
+    keep_th = sys_thread_start(keep_main, NULL);
     enc_th = sys_thread_start(enc_main, NULL);
     audio_set_tap(msxlink_feed);
     return true;
@@ -2131,6 +2877,7 @@ void msxlink_stop(void)
     running = false;
     sys_thread_join(accept_th);
     sys_thread_join(enc_th);
+    if (keep_th) { sys_thread_join(keep_th); keep_th = NULL; }
     sock_close(lsock);
     lsock = BAD_SOCK;
     // (the listeners' threads end by themselves: they see running false)

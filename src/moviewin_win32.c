@@ -766,7 +766,7 @@ static void tick(void)
                   : s.phase == PTV_PICTURES ? s1 + s.pct * (100 - s1) / 100 : 0;
         SendDlgItemMessageW(win, ID_PROG, PBM_SETPOS, (WPARAM)total, 0);
     }
-    if (s.phase != last_phase && last_phase >= 0 && s.phase == PTV_DONE) { last_phase = s.phase; ask_send(&s); }
+    if (s.phase != last_phase && last_phase >= 0 && s.phase == PTV_DONE) { last_phase = s.phase; if (!s.preview) ask_send(&s); }
     else if (s.phase == PTV_FAILED && last_phase != PTV_FAILED && last_phase >= 0)
     {
         last_phase = s.phase;
