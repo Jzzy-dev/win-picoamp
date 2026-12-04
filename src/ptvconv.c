@@ -485,11 +485,39 @@ bool ptvconv_start(const ptv_job *j)
     cancel = false;
     st.phase = PTV_SOUND;
     snprintf(st.id, sizeof st.id, "%s", job.id);
+    st.preview = job.preview;
     st.link = ptvconv_is_link(job.src);
     sys_thread *t = sys_thread_start(job_main, NULL);
     if (!t) { busy = false; st.phase = PTV_FAILED; snprintf(st.msg, sizeof st.msg, "No thread"); return true; }
     sys_thread_detach(t);
     return true;
+}
+
+bool ptvconv_adopt(const char *id, const char *ptv, const char *name, uint32_t ms)
+{
+    init_lock();
+    if (busy) return false;
+    sys_lock(lock);
+    memset(&st, 0, sizeof st);
+    st.phase = PTV_DONE;
+    st.pct = 100;
+    st.preview = true;
+    st.link = true;
+    st.length_ms = ms;
+    snprintf(st.id, sizeof st.id, "%s", id);
+    snprintf(st.ptv, sizeof st.ptv, "%s", ptv);
+    snprintf(st.name, sizeof st.name, "%s", name);
+    snprintf(st.msg, sizeof st.msg, "made before");
+    sys_unlock(lock);
+    return true;
+}
+
+void ptvconv_moved(const char *ptv)
+{
+    init_lock();
+    sys_lock(lock);
+    snprintf(st.ptv, sizeof st.ptv, "%s", ptv);
+    sys_unlock(lock);
 }
 
 void ptvconv_state(ptv_state *s)

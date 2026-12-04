@@ -528,7 +528,9 @@ rm -f "$T/movies/Unicode Test Video s01.PTV"
   printf 'tail '; curl -s -o /dev/null -w '%{http_code}\n' -H 'Range: bytes=-7' "http://localhost:18778/movies/yt/file?id=s01"
   curl -s -o $T/yt_grown "http://localhost:18778/movies/yt/file?id=s01"
   printf 'status '; curl -s "http://localhost:18778/movies/yt/status" | tr '\n' '|'; echo
-  cmp -s $T/yt_grown "$T/movies/Unicode Test Video s01.PTV" && echo "grown same"
+  # (the same; only the note's average KB/s, bytes 53-54, is written at the end: it may differ)
+  [ "$(stat -c %s $T/yt_grown)" = "$(stat -c %s "$T/movies/Unicode Test Video s01.PTV")" ] && \
+    [ "$(cmp -l $T/yt_grown "$T/movies/Unicode Test Video s01.PTV" | awk '$1 != 53 && $1 != 54' | wc -l)" = 0 ] && echo "grown same"
   curl -s -o $T/yt_from -H 'Range: bytes=1000-' "http://localhost:18778/movies/yt/file?id=s01"
   tail -c +1001 "$T/movies/Unicode Test Video s01.PTV" | cmp -s - $T/yt_from && echo "from 1000 same"
   printf 'wrong '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/yt/file?id=s09"
@@ -569,6 +571,123 @@ check "delete: it is gone" "$yt" "^delgone gone$"
 check "delete: only movies in the movie folder" "$yt" "^delbad 403$"
 check "speed test: an answer" "$yt" "^speed0 ok$"
 check "speed test: 300 KB" "$yt" "^speed 307200$"
+
+# PicoTube's previews (p=1): made in History, only the last 5 kept; G keeps one (by its
+# id while it plays or is made, or by its path in History): into the movie folder
+( set +e
+  for i in $(seq 1 120); do curl -s -o /dev/null "http://localhost:18778/movies/yt/status" && break; sleep 0.5; done
+  for n in 1 2 3 4 5 6; do
+    curl -s "http://localhost:18778/movies/yt/get?id=p0$n&p=1&r=0&k=128" >> $T/prev_get.log
+    for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+    sleep 1.1
+  done
+  printf 'hist '; ls "$T/movies/History" | grep -c PTV
+  printf 'oldest '; [ -e "$T/movies/History/Unicode Test Video p01.PTV" ] && echo there || echo gone
+  printf 'notroot '; [ -e "$T/movies/Unicode Test Video p06.PTV" ] && echo there || echo no
+  printf 'list '; curl -s "http://localhost:18778/movies/list?path=History" | grep -c '^f '
+  printf 'nodl '; curl -s "http://localhost:18778/movies/list?path=" | grep -c '^d download' 
+  printf 'keepid '; curl -s "http://localhost:18778/movies/yt/keep?id=p06"
+  printf 'keptid '; [ -e "$T/movies/Unicode Test Video p06.PTV" ] && [ ! -e "$T/movies/History/Unicode Test Video p06.PTV" ] && echo moved || echo no
+  printf 'stillplays '; curl -s -o $T/kept_stream "http://localhost:18778/movies/yt/file?id=p06"; cmp -s $T/kept_stream "$T/movies/Unicode Test Video p06.PTV" && echo same || echo differs
+  printf 'keeppath '; curl -s "http://localhost:18778/movies/keep?path=History%2FUnicode%20Test%20Video%20p03.PTV"
+  printf 'keeptwice '; curl -s "http://localhost:18778/movies/keep?path=History%2FUnicode%20Test%20Video%20p03.PTV"
+  printf 'keepnot '; curl -s "http://localhost:18778/movies/keep?path=Movie%20test.PTV"
+  printf 'keepgone '; curl -s "http://localhost:18778/movies/yt/keep?id=zz9"
+  printf 'replay '; curl -s "http://localhost:18778/movies/yt/get?id=p04&p=1" | tr '\n' '|'; curl -s "http://localhost:18778/movies/yt/status" | head -1 | tr '\n' '|'
+  curl -s -o $T/replay "http://localhost:18778/movies/yt/file?id=p04"; cmp -s $T/replay "$T/movies/History/Unicode Test Video p04.PTV" && echo same || echo differs
+  printf 'replaykept '; curl -s "http://localhost:18778/movies/yt/get?id=p06&p=1" | tr '\n' '|'
+  curl -s -o $T/replay2 "http://localhost:18778/movies/yt/file?id=p06"; cmp -s $T/replay2 "$T/movies/Unicode Test Video p06.PTV" && echo same || echo differs
+  sleep 2
+  printf 'keepother '; curl -s "http://localhost:18778/movies/yt/keep?id=p02"
+  curl -s -o /dev/null "http://localhost:18778/movies/yt/get?id=p07&p=1"
+  printf 'keeplater '; curl -s "http://localhost:18778/movies/yt/keep?id=p07"
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+  curl -s -o /dev/null "http://localhost:18778/movies/yt/status"
+  printf 'keptlater '; [ -e "$T/movies/Unicode Test Video p07.PTV" ] && echo moved || echo no
+  curl -s -o /dev/null "http://localhost:18778/movies/yt/get?id=p09&p=1"
+  printf 'keepquiet '; curl -s "http://localhost:18778/movies/yt/keep?id=p09"
+  sleep 10
+  printf 'keptquiet '; [ -e "$T/movies/Unicode Test Video p09.PTV" ] && echo moved || echo no
+  curl -s -o /dev/null "http://localhost:18778/movies/yt/get?id=p10&p=1"
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+  curl -s --limit-rate 40k -o $T/slow "http://localhost:18778/movies/yt/file?id=p10" & SLOW=$!
+  sleep 1
+  printf 'keepread '; curl -s "http://localhost:18778/movies/yt/keep?id=p10"
+  printf 'whileread '; [ -e "$T/movies/History/Unicode Test Video p10.PTV" ] && echo stays || echo moved
+  wait $SLOW; sleep 3
+  printf 'afterread '; [ -e "$T/movies/Unicode Test Video p10.PTV" ] && [ ! -e "$T/movies/History/Unicode Test Video p10.PTV" ] && echo moved || echo no
+  printf 'readall '; cmp -s $T/slow "$T/movies/Unicode Test Video p10.PTV" && echo same || echo differs
+  printf 'thumbs '; curl -s "http://localhost:18778/movies/yt/thumbs?w=80&h=45&ids=abc,def-1,bad%21" -o $T/thumbs; wc -c < $T/thumbs
+  printf 'thumbpx '; od -An -tu1 -j 0 -N 1 $T/thumbs | tr -d ' '; od -An -tu1 -j 3599 -N 1 $T/thumbs | tr -d ' '
+  printf 'thumbbad '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/yt/thumbs?w=80&h=45&ids="
+  printf 'again '; curl -s "http://localhost:18778/movies/yt/get?id=p08"
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+  printf 'normal '; [ -e "$T/movies/Unicode Test Video p08.PTV" ] && echo root || echo no
+) > $T/prev.log 2>&1 &
+CLI=$!
+export PICOAMP_TEST_THUMB=$PWD/tests/thumb.jpg
+out=$(run "msxlink on; wait 58000; msxlink off")
+unset PICOAMP_TEST_THUMB
+wait $CLI || true
+pv=$(cat $T/prev.log)
+check "previews: only the last 5 in History" "$pv" "^hist 5$"
+check "previews: the oldest went" "$pv" "^oldest gone$"
+check "previews: not in the movie folder" "$pv" "^notroot no$"
+check "previews: History for PicoTube's list" "$pv" "^list 5$"
+check "previews: the download folder is never listed" "$pv" "^nodl 0$"
+check "previews: G by its id" "$pv" "^keepid ok Unicode Test Video p06.PTV$"
+check "previews: kept = moved into the movie folder" "$pv" "^keptid moved$"
+check "previews: it still plays after it moved" "$pv" "^stillplays same$"
+check "previews: G on one in History" "$pv" "^keeppath ok Unicode Test Video p03.PTV$"
+check "previews: once" "$pv" "^keeptwice e ONLY ONE OF THE HISTORY$"
+check "previews: only History's" "$pv" "^keepnot e ONLY ONE OF THE HISTORY$"
+check "previews: by id one of the earlier previews too" "$pv" "^keepother ok Unicode Test Video p02.PTV$"
+check "previews: by id one that is gone" "$pv" "^keepgone e NOT ON THE PC ANY MORE: PLAY IT, THEN G$"
+check "previews: played again from History at once (not made again)" "$pv" "^replay ok p|done 100 1 6000|same$"
+check "previews: a kept one plays again from the movie folder" "$pv" "^replaykept ok p|same$"
+check "previews: G while it is made: kept when made" "$pv" "^keeplater \(later\|ok .*\)$"
+check "previews: ... and it is" "$pv" "^keptlater moved$"
+check "previews: G while made, then nothing more asked" "$pv" "^keepquiet later$"
+check "previews: ... kept anyway once made" "$pv" "^keptquiet moved$"
+check "previews: G while it is read: later" "$pv" "^keepread later$"
+check "previews: ... not moved while read" "$pv" "^whileread stays$"
+check "previews: ... moved when the stream ended" "$pv" "^afterread moved$"
+check "previews: ... the stream was whole" "$pv" "^readall same$"
+check "previews: without p=1 as before" "$pv" "^again ok$"
+check "previews: the answer says preview" "$(grep -c "^ok p$" $T/prev_get.log 2>/dev/null)" "^[1-9]"
+check "previews: ... into the movie folder" "$pv" "^normal root$"
+check "covers: two asked (a bad id left out), 80 x 45 each" "$pv" "^thumbs 7200$"
+check "covers: SCREEN 8 colours (dark at the top left, red at the bottom right)" "$pv" "^thumbpx [0-9]*$"
+check "covers: nothing asked: 400" "$pv" "^thumbbad 400$"
+
+# PicoTube's playlists: the movie folder's Playlists (.m3u/.m3u8), each line for PicoTube
+mkdir -p "$T/movies/Playlists" "$T/movies/Cats"
+cp "$T/movies/Unicode Test Video p08.PTV" "$T/movies/Cats/Kitten.PTV"
+printf '\357\273\277#EXTM3U\r\n#EXTINF:61,Caf\303\251 song\r\nhttps://www.youtube.com/watch?v=abcdefghijk&t=3\r\n..\\Cats\\Kitten.PTV\r\nfile:///%s/Cats/Kitten.PTV\r\nC:\\Elsewhere\\x.mp4\r\nhttps://youtu.be/ABCDEFGHIJK\r\npc:Cats/Kitten.PTV\r\nhttp://nas.local/movie.ptv\r\n../../outside.PTV\r\n' "$(echo "$PWD/$T/movies" | sed 's| |%20|g')" > "$T/movies/Playlists/Party mix.m3u"
+printf '#EXTM3U\n' > "$T/movies/Playlists/Empty.M3U8"
+printf 'not a list\n' > "$T/movies/Playlists/notes.txt"
+( set +e
+  for i in $(seq 1 120); do curl -s -o /dev/null "http://localhost:18778/movies/yt/status" && break; sleep 0.5; done
+  printf 'lists '; curl -s "http://localhost:18778/movies/playlists" | tr '\n' '|'; echo
+  curl -s "http://localhost:18778/movies/playlist?name=Party%20mix" | sed 's/^/pl /' | tr '\t' '~'
+  printf 'nolist '; curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:18778/movies/playlist?name=Nope"
+  printf 'empty '; curl -s "http://localhost:18778/movies/playlist?name=Empty" | tr '\n' '|'; echo
+) > $T/pl.log 2>&1 &
+CLI=$!
+out=$(run "msxlink on; wait 6000; msxlink off")
+wait $CLI || true
+pl=$(cat $T/pl.log)
+echo "$pl" | sed 's/^/    pl: /' | head -20
+check "playlists: the .m3u and .m3u8 (not other files)" "$pl" "^lists l Empty|l Party mix|$"
+check "playlists: YouTube's watch link, its title for the MSX" "$pl" "^pl t~y~61000~abcdefghijk~Caf. song$"
+check "playlists: a movie beside it (..\\)" "$pl" "^pl t~p~[0-9]*~Cats/Kitten.PTV~Kitten$"
+check "playlists: a file:/// address" "$pl" "^pl t~p~[0-9]*~Cats/Kitten.PTV~Kitten$"
+check "playlists: youtu.be" "$pl" "^pl t~y~0~ABCDEFGHIJK~ABCDEFGHIJK$"
+check "playlists: PicoTube's own pc:" "$pl" "^pl t~p~0~Cats/Kitten.PTV~Cats/Kitten.PTV$"
+check "playlists: a server's address" "$pl" "^pl t~u~0~http://nas.local/movie.ptv~"
+check "playlists: not for PicoTube: skipped (an .mp4 elsewhere, outside the folder)" "$pl" "^pl s 2$"
+check "playlists: no such one: 404" "$pl" "^nolist 404$"
+check "playlists: an empty one" "$pl" "^empty s 0|$"
 
 # PicoTube's USB cable: PicoAmp as the cartridge's ESP (a pty for the USB serial port)
 usb=$(python3 tests/usb_cart.py $BIN $T/cfg 18778 2>&1)

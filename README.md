@@ -140,6 +140,17 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
   * PicoTube's choices for a YouTube movie: `/movies/yt/get?id=&r=64&m=s8&b=0&k=96` (the WiFi's
     limit, the screen, the light, the sound); `&p=2` on a search: its next 15. `/movies/delete?path=`:
     PicoTube's D, a movie of the movie folder into the recycle bin.
+  * **Previews (PicoTube 1.13):** `&p=1` on get makes the movie in `Videos\PicoTube\History`, of which
+    only the last 5 are kept (`index.txt` remembers which video is which: played again, it starts at
+    once). PicoTube's G keeps one for good: `/movies/yt/keep?id=` (the one that plays or is made) or
+    `/movies/keep?path=History/NAME.PTV` moves it into the movie folder (`ok NAME`, or `later`: when it
+    is made and nobody reads it any more). `History\keep.log` says what happened.
+  * **Covers (PicoTube 1.13):** `/movies/yt/thumbs?w=80&h=45&ids=A,B`: YouTube's thumbnails one after
+    the other as SCREEN 8 bytes (GGGRRRBB, dithered), w x h each.
+  * **Playlists (PicoTube 1.13):** .m3u / .m3u8 files in `Videos\PicoTube\Playlists` (VLC's, Winamp's,
+    by hand). `/movies/playlists`: `l NAME` each; `/movies/playlist?name=`: its lines for PicoTube,
+    `t TAB KIND TAB MS TAB REF TAB TITLE` (p a .PTV in the movie folder, by full path, relative or
+    `file:///`; y a YouTube link; u a server's address), then `s N` lines skipped (other files).
   * The movie window's tick at the card's list: each new movie straight into it, without asking.
   * **Add...** at the card's list: movies (and MP3s) made before, chosen anywhere on the PC. The list
     shows how each was made (its note: the screen, the sound, the WiFi's limit, KB a second).

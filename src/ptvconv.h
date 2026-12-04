@@ -32,6 +32,7 @@ typedef struct
     bool   keep_borders;            // false: black borders in the video (4:3 in 16:9 ...) cut away first
     int    max_kbs;                 // at most so many KB a second (0: no limit; 64: the WiFi)
     char   id[32];                  // PicoTube asked (a YouTube video's id): it plays it while it is made
+    bool   preview;                 // PicoTube's preview (History\, the last 5): no question to send it
 } ptv_job;
 
 enum { PTV_IDLE, PTV_DOWNLOAD, PTV_SOUND, PTV_PICTURES, PTV_DONE, PTV_FAILED, PTV_CANCELLED };
@@ -48,12 +49,16 @@ typedef struct
     char id[32], part[1200];
     uint32_t made_ms, dur_ms, pics_t0;
     bool ready;                     // PicoTube can start it now: it will not catch up
+    bool preview;                   // (ptv_job's)
 } ptv_state;
 
 bool ptvconv_is_link(const char *s);
 const char *ptvconv_default_dir(void);    // Videos\PicoTube
 bool ptvconv_start(const ptv_job *j);     // false: one is already busy
 void ptvconv_state(ptv_state *s);
+void ptvconv_moved(const char *ptv);      // the made movie is elsewhere now (PicoTube's keep)
+// a preview made before (PicoTube's history): as if just made, for yt/file (false: one is busy)
+bool ptvconv_adopt(const char *id, const char *ptv, const char *name, uint32_t ms);
 void ptvconv_cancel(void);
 bool ptvconv_busy(void);
 // yt-dlp: a search (or a link: the video, or a playlist's) -> "y ID MS TITLE\n" a
