@@ -5,6 +5,13 @@ for the PicoVerse 2350 cartridge, on a modern Windows PC. Every page is drawn ce
 with the same colours, font, keys and behaviour. It uses the PC's own sound card and internet connection,
 and the window can be any size.
 
+ENABLING USB NETWORK WITH 483KB/s on MSX. Revolutionary and never before seen on MSX >>> enabling the highest quality largest sized first time Youtube videos on MSX ever.
+
+3.31 supports full functionality of [PicoTube ](https://github.com/Jzzy-dev/msx-picotube)streaming youtube video on MSX with playlists, cover view, and more
+
+3.3 Includes support for [PicoTube ](https://github.com/Jzzy-dev/msx-picotube) under the Y button.
+
+
 | Playing | Internet radio: search | Equalizer (G) |
 |---|---|---|
 | ![Playing](docs/playing.png) | ![Search](docs/search.png) | ![Equalizer](docs/equalizer.png) |
@@ -18,6 +25,8 @@ and the window can be any size.
 | ![Markets](docs/markets.png) | ![The day](docs/markets_chart.png) | ![A year](docs/markets_year.png) |
 
 *(The screenshots come from the test build, with its test music, stations, places and feeds.)*
+
+<img width="1191" height="582" alt="PicoAmp_GeDf5otBOG" src="https://github.com/user-attachments/assets/9f649416-606f-4a93-a728-b0c062dde830" />
 
 ## Spotify, other players and Sonos
 
