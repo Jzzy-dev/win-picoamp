@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ptvconv.h"
 #include "ptvwrite.h"
 #include "proc.h"
@@ -19,7 +20,7 @@
 #include "vesp.h"
 
 enum { ID_TOOLS = 100, ID_RECHECK, ID_GET_FF, ID_GET_YT, ID_SRC, ID_BROWSE, ID_PASTE, ID_MODE, ID_BRIGHT,
-       ID_DIR, ID_DIR_PICK, ID_DIR_OPEN, ID_KBPS, ID_MP3, ID_WIFI, ID_AUTOSEND, ID_GO, ID_STOP, ID_PROG, ID_STATUS, ID_BOX, ID_BOX_DEL, ID_BOX_ADD, ID_HINT,
+       ID_DIR, ID_DIR_PICK, ID_DIR_OPEN, ID_COOKIES, ID_KBPS, ID_MP3, ID_WIFI, ID_AUTOSEND, ID_GO, ID_STOP, ID_PROG, ID_STATUS, ID_BOX, ID_BOX_DEL, ID_BOX_ADD, ID_HINT,
        ID_OPEN_LINK, ID_COPY_LINK, ID_SHOW_FILE, ID_VIEW, ID_TO_CARD, ID_BORDERS };
 #define WM_CARD (WM_APP + 2)
 #define WM_TOOLS (WM_APP + 1)
@@ -88,9 +89,14 @@ static void show_tools(void)
     tool_line(t, sizeof t, "ffmpeg", &tools.ffmpeg, "not found: needed (Get ffmpeg)");
     tool_line(t, sizeof t, "ffprobe", &tools.ffprobe, "not found: needed (comes with ffmpeg)");
     tool_line(t, sizeof t, "yt-dlp", &tools.ytdlp, "not found: only for links (Get yt-dlp)");
-    tool_line(t, sizeof t, "Python", &tools.python, "not found: only for yt-dlp as a Python module");
+    // YouTube's JavaScript challenge (yt-dlp 2025.11 on): Deno, else Node 20+
+    if (tools.deno.ok) tool_line(t, sizeof t, "Deno", &tools.deno, "");
+    else if (tools.node.ok) tool_line(t, sizeof t, "Node", &tools.node, "");
+    else { ptv_tool none = { "", "", false }; tool_line(t, sizeof t, "Deno", &none, "not found: YouTube needs it (Get Deno)"); }
     set_text(ID_TOOLS, t);
     EnableWindow(GetDlgItem(win, ID_GET_FF), TRUE);
+    // (ffmpeg there, no JavaScript program: the button gets Deno)
+    SetDlgItemTextW(win, ID_GET_FF, tools.ffmpeg.ok && !tools.deno.ok && !tools.node.ok ? L"Get Deno" : L"Get ffmpeg");
     SetDlgItemTextW(win, ID_GET_YT, tools.ytdlp.ok ? L"Update yt-dlp" : L"Get yt-dlp");
 }
 
@@ -98,7 +104,8 @@ static void show_tools(void)
 static void console(const char *cmd)
 {
     char cl[1400];
-    snprintf(cl, sizeof cl, "/k %s", cmd);
+    // (/s and quotes round it all: cmd takes off just those, the command's own quotes stay)
+    snprintf(cl, sizeof cl, "/s /k \"%s\"", cmd);
     wchar_t *w = W(cl);
     ShellExecuteW(win, L"open", L"cmd.exe", w, NULL, SW_SHOWNORMAL);
     free(w);
@@ -115,6 +122,20 @@ static void get_ffmpeg(void)
             console("winget install --id Gyan.FFmpeg -e");
     }
     else plat_open_url("https://www.gyan.dev/ffmpeg/builds/");
+}
+
+// Deno: the JavaScript program yt-dlp solves YouTube's challenge with
+static void get_deno(void)
+{
+    if (have_winget())
+    {
+        if (MessageBoxW(win, L"Install Deno with winget (DenoLand.Deno)?\n\nyt-dlp needs it for YouTube since November 2025 "
+                             L"(YouTube's JavaScript challenge). A console window shows it; then press Check again here.\n"
+                             L"(PicoAmp may need a restart to see the new PATH.)",
+                        L"PicoTube movies", MB_YESNO | MB_ICONQUESTION) == IDYES)
+            console("winget install --id DenoLand.Deno -e");
+    }
+    else plat_open_url("https://deno.com/");
 }
 
 static void get_ytdlp(void)
@@ -140,6 +161,46 @@ static void get_ytdlp(void)
             console("winget install --id yt-dlp.yt-dlp -e");
     }
     else plat_open_url("https://github.com/yt-dlp/yt-dlp/releases/latest");
+}
+
+// ---------------------------------------------------------------- YouTube's sign-in
+// (cfg.movie_cookies: "" none, "firefox", or a cookies.txt; the list shows which)
+static void cookies_fill(HWND c)
+{
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"None (until YouTube asks: \"not a bot\")");
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"Firefox's cookies (signed in to YouTube there)");
+    wchar_t f[1200];
+    if (cfg.movie_cookies[0] && u_stricmp(cfg.movie_cookies, "firefox"))
+    {
+        wchar_t w[1100];
+        MultiByteToWideChar(CP_UTF8, 0, cfg.movie_cookies, -1, w, 1100);
+        swprintf(f, 1200, L"cookies.txt: %ls", w);
+    }
+    else swprintf(f, 1200, L"A cookies.txt file ...");
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)f);
+    SendMessageW(c, CB_SETCURSEL, !cfg.movie_cookies[0] ? 0 : !u_stricmp(cfg.movie_cookies, "firefox") ? 1 : 2, 0);
+}
+
+static void cookies_pick(HWND c)
+{
+    int i = (int)SendMessageW(c, CB_GETCURSEL, 0, 0);
+    if (i == 0) cfg.movie_cookies[0] = 0;
+    else if (i == 1) u_copy(cfg.movie_cookies, sizeof cfg.movie_cookies, "firefox");
+    else
+    {
+        wchar_t file[1100] = L"";
+        OPENFILENAMEW of = { sizeof of };
+        of.hwndOwner = win;
+        of.lpstrFilter = L"cookies.txt (Netscape format)\0*.txt\0All files\0*.*\0";
+        of.lpstrFile = file;
+        of.nMaxFile = 1100;
+        of.lpstrTitle = L"YouTube's cookies for yt-dlp (exported from a browser signed in to YouTube)";
+        of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (GetOpenFileNameW(&of)) WideCharToMultiByte(CP_UTF8, 0, file, -1, cfg.movie_cookies, (int)sizeof cfg.movie_cookies, NULL, NULL);
+    }
+    config_save();
+    cookies_fill(c);
 }
 
 // ---------------------------------------------------------------- choosing
@@ -218,16 +279,25 @@ static void pick_dir(void)
     CoTaskMemFree(id);
 }
 
+// the modes (the bigger pictures: each step 10% wider and taller; PicoTube 1.14 and
+// later)
+#define N_MODES 9
+static const char *const modes[N_MODES] = { "s8", "s8x110", "s8x121", "s8x133", "s5", "s5l", "s5x110", "s5x121", "s5x133" };
+static const wchar_t *const mode_names[N_MODES] = {
+    L"SCREEN 8, 128 x 106 (best)", L"SCREEN 8, 140 x 116", L"SCREEN 8, 156 x 128",
+    L"SCREEN 8, 172 x 140", L"SCREEN 5, 128 x 106", L"SCREEN 5 large, 192 x 144",
+    L"SCREEN 5, 212 x 158", L"SCREEN 5, 232 x 174", L"SCREEN 5, 252 x 192" };
+
 static void save_settings(void)
 {
     char d[1024];
     get_text(ID_DIR, d, sizeof d);
     u_copy(cfg.movie_dir, sizeof cfg.movie_dir, strcmp(d, ptvconv_default_dir()) ? d : "");
     int m = (int)SendDlgItemMessageW(win, ID_MODE, CB_GETCURSEL, 0, 0);
-    u_copy(cfg.movie_mode, sizeof cfg.movie_mode, m == 1 ? "s5" : m == 2 ? "s5l" : "s8");
+    u_copy(cfg.movie_mode, sizeof cfg.movie_mode, m >= 0 && m < N_MODES ? modes[m] : "s8");
     cfg.movie_bright = (int)SendDlgItemMessageW(win, ID_BRIGHT, CB_GETCURSEL, 0, 0) - 2;
     int kb = (int)SendDlgItemMessageW(win, ID_KBPS, CB_GETCURSEL, 0, 0);
-    cfg.movie_kbps = kb == 1 ? 128 : kb == 2 ? 64 : 96;
+    cfg.movie_kbps = kb == 1 ? 128 : kb == 2 ? 64 : kb == 3 ? 0 : 96;
     cfg.movie_mp3 = IsDlgButtonChecked(win, ID_MP3) == BST_CHECKED;
     cfg.movie_keep_borders = IsDlgButtonChecked(win, ID_BORDERS) != BST_CHECKED;
     cfg.movie_send = IsDlgButtonChecked(win, ID_AUTOSEND) == BST_CHECKED;
@@ -277,6 +347,8 @@ typedef struct
     char kind;                      // 'u' up, 'v' a partition, 'd' a folder, 'f' a movie, 'i' a line of news
     uint64_t size;
     uint32_t ms;
+    int64_t added;                  // when it came (this PC: Unix seconds; the card: YYYYMMDD)
+    uint32_t day;                   // (that day, YYYYMMDD: shown)
     int scr, bw, bh;
     bool note, info;
     unsigned snd, lim, avg;
@@ -321,6 +393,9 @@ static void row_info(row_t *w)
     if (pf) fclose(pf);
 }
 
+// the order: a click on a column's heading (Name, Size, Length, Screen, Added) sorts by
+// it, again the other way round; folders stay first, by name
+static int sort_col, sort_dir = 1;  // (1 up, -1 down)
 static int row_cmp(const void *a, const void *b)
 {
     const row_t *x = a, *y = b;
@@ -328,7 +403,20 @@ static int row_cmp(const void *a, const void *b)
     const char *px = strchr(order, x->kind), *py = strchr(order, y->kind);
     if (px != py) return (int)(px - py);
     if (x->kind == 'v') return strcmp(x->path, y->path);
-    return u_stricmp(x->name, y->name);
+    if (x->kind == 'f' && sort_col)
+    {
+        int64_t p = 0, q = 0;
+        switch (sort_col)
+        {
+        case 1: p = (int64_t)x->size; q = (int64_t)y->size; break;
+        case 2: p = x->ms; q = y->ms; break;
+        case 3: p = (x->scr ? x->scr : 99) * 100000LL - x->bw * x->bh; q = (y->scr ? y->scr : 99) * 100000LL - y->bw * y->bh; break;
+        case 4: p = x->added; q = y->added; break;
+        }
+        if (p != q) return (p < q ? -1 : 1) * sort_dir;
+        return u_stricmp(x->name, y->name);
+    }
+    return u_stricmp(x->name, y->name) * (sort_col ? 1 : sort_dir);
 }
 
 static void lv_text(HWND lv, int row, int col, const char *t)
@@ -383,18 +471,19 @@ static void show_rows(bool keep)
             snprintf(t, sizeof t, "%d (%dx%d)", w->scr, w->bw, w->bh);
             lv_text(lv, i, 3, t);
         }
+        if (w->day) { snprintf(t, sizeof t, "%04u-%02u-%02u", (unsigned)(w->day / 10000), (unsigned)(w->day / 100 % 100), (unsigned)(w->day % 100)); lv_text(lv, i, 4, t); }
         if (w->note)
         {
             snprintf(t, sizeof t, "%u kbit/s", w->snd);
-            lv_text(lv, i, 4, w->snd ? t : "-");
+            lv_text(lv, i, 5, w->snd ? t : "-");
             if (w->lim) snprintf(t, sizeof t, "WiFi %u KB/s", w->lim); else snprintf(t, sizeof t, "none (card, USB)");
-            lv_text(lv, i, 5, t);
-            snprintf(t, sizeof t, "%u", w->avg);
             lv_text(lv, i, 6, t);
+            snprintf(t, sizeof t, "%u", w->avg);
+            lv_text(lv, i, 7, t);
         }
-        else if (w->info) lv_text(lv, i, 6, "(no note)");
-        lv_text(lv, i, 7, w->state);
-        lv_text(lv, i, 8, w->src[0] ? w->src : view == 2 ? "" : "(a file)");
+        else if (w->info) lv_text(lv, i, 7, "(no note)");
+        lv_text(lv, i, 8, w->state);
+        lv_text(lv, i, 9, w->src[0] ? w->src : view == 2 ? "" : "(a file)");
     }
     if (sel >= 0 && sel < n_rows)
     {
@@ -405,6 +494,41 @@ static void show_rows(bool keep)
     }
     SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(lv, NULL, TRUE);
+}
+
+// the heading's arrow on the sorted column
+static void sort_arrow(void)
+{
+    HWND hd = (HWND)SendDlgItemMessageW(win, ID_BOX, LVM_GETHEADER, 0, 0);
+    for (int c = 0; hd && c < 5; c++)
+    {
+        HDITEMW hi = { HDI_FORMAT };
+        SendMessageW(hd, HDM_GETITEMW, (WPARAM)c, (LPARAM)&hi);
+        hi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (c == sort_col) hi.fmt |= sort_dir > 0 ? HDF_SORTUP : HDF_SORTDOWN;
+        SendMessageW(hd, HDM_SETITEMW, (WPARAM)c, (LPARAM)&hi);
+    }
+}
+
+static void sort_by(int col)
+{
+    if (col < 0 || col > 4) return;
+    // (first: the name A-Z, the screen 5 then 8; the size, length, date: the biggest, newest first)
+    if (col == sort_col) sort_dir = -sort_dir;
+    else { sort_col = col; sort_dir = col == 0 || col == 3 ? 1 : -1; }
+    sort_arrow();
+    HWND lv = GetDlgItem(win, ID_BOX);
+    row_t *w = sel_row();
+    char keep[1100] = "";
+    if (w) snprintf(keep, sizeof keep, "%s", w->path);
+    if (rows && n_rows) qsort(rows, (size_t)n_rows, sizeof *rows, row_cmp);
+    int at = 0;
+    for (int i = 0; keep[0] && i < n_rows; i++) if (!strcmp(rows[i].path, keep)) { at = i; break; }
+    LVITEMW it = { 0 };
+    it.stateMask = it.state = LVIS_SELECTED | LVIS_FOCUSED;
+    show_rows(false);
+    SendMessageW(lv, LVM_SETITEMSTATE, (WPARAM)at, (LPARAM)&it);
+    SendMessageW(lv, LVM_ENSUREVISIBLE, (WPARAM)at, FALSE);
 }
 
 // the right-hand buttons and the hint, as the view wants them
@@ -490,6 +614,14 @@ static void list_pc(void)
         if (d[i].is_dir) { snprintf(w->name, sizeof w->name, "%s", nm); continue; }
         snprintf(w->name, sizeof w->name, "%.*s", (int)(k - 4), nm);
         w->size = d[i].size;
+        w->added = d[i].added;
+        if (d[i].added > 0)
+        {
+            time_t t = (time_t)d[i].added;
+            struct tm tm;
+            localtime_s(&tm, &t);
+            w->day = (uint32_t)((tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday);
+        }
         row_info(w);
         if (in_box(w->path)) snprintf(w->state, sizeof w->state, "in the card's list");
     }
@@ -600,11 +732,13 @@ static void card_answered(void)
         }
         else if (line[0] == 'f' && line[1] == ' ' && (w = new_row()))
         {
-            // f SIZE MS SCREEN BW BH SOUND LIMIT AVG \t LINK \t NAME
+            // f SIZE MS SCREEN BW BH SOUND LIMIT AVG [DATE] \t LINK \t NAME (DATE YYYYMMDD: PicoTube 1.14)
             w->kind = 'f';
             unsigned long long sz = 0;
-            unsigned long ms = 0;
-            sscanf(line + 2, "%llu %lu %d %d %d %u %u %u", &sz, &ms, &w->scr, &w->bw, &w->bh, &w->snd, &w->lim, &w->avg);
+            unsigned long ms = 0, day = 0;
+            sscanf(line + 2, "%llu %lu %d %d %d %u %u %u %lu", &sz, &ms, &w->scr, &w->bw, &w->bh, &w->snd, &w->lim, &w->avg, &day);
+            w->day = (uint32_t)day;
+            w->added = (int64_t)day;
             w->size = sz;
             w->ms = (uint32_t)ms;
             w->info = w->scr != 0;
@@ -787,8 +921,13 @@ static void build(void)
     HFONT mono = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
 
     add(L"BUTTON", L"The programs it uses", BS_GROUPBOX, 10, 6, 600, 112, 0);
-    HWND t = add(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 26, 470, 66, ID_TOOLS);
+    HWND t = add(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 26, 470, 62, ID_TOOLS);
     SendMessageW(t, WM_SETFONT, (WPARAM)mono, TRUE);
+    // YouTube's "not a bot" check: yt-dlp signs in with a browser's cookies (Firefox: Chrome
+    // and Edge lock theirs since 2024), or a cookies.txt
+    add(L"STATIC", L"YouTube sign-in:", SS_LEFT, 22, 93, 100, 18, 0);
+    HWND ck = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 124, 89, 368, 200, ID_COOKIES);
+    cookies_fill(ck);
     add(L"BUTTON", L"Check again", BS_PUSHBUTTON, 500, 24, 100, 26, ID_RECHECK);
     add(L"BUTTON", L"Get ffmpeg", BS_PUSHBUTTON, 500, 54, 100, 26, ID_GET_FF);
     add(L"BUTTON", L"Get yt-dlp", BS_PUSHBUTTON, 500, 84, 100, 26, ID_GET_YT);
@@ -800,10 +939,11 @@ static void build(void)
 
     add(L"STATIC", L"Mode:", SS_LEFT, 12, 188, 50, 18, 0);
     HWND m = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 64, 184, 210, 200, ID_MODE);
-    SendMessageW(m, CB_ADDSTRING, 0, (LPARAM)L"SCREEN 8, 128 x 106 (best)");
-    SendMessageW(m, CB_ADDSTRING, 0, (LPARAM)L"SCREEN 5, 128 x 106");
-    SendMessageW(m, CB_ADDSTRING, 0, (LPARAM)L"SCREEN 5 large, 192 x 144");
-    SendMessageW(m, CB_SETCURSEL, !strcmp(cfg.movie_mode, "s5") ? 1 : !strcmp(cfg.movie_mode, "s5l") ? 2 : 0, 0);
+    for (int i = 0; i < N_MODES; i++) SendMessageW(m, CB_ADDSTRING, 0, (LPARAM)mode_names[i]);
+    SendMessageW(m, CB_SETDROPPEDWIDTH, 320, 0);      // (the sizes' longer names)
+    int cur = 0;
+    for (int i = 0; i < N_MODES; i++) if (!strcmp(cfg.movie_mode, modes[i])) cur = i;
+    SendMessageW(m, CB_SETCURSEL, cur, 0);
     add(L"STATIC", L"Light:", SS_LEFT, 292, 188, 50, 18, 0);
     HWND b = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 342, 184, 90, 200, ID_BRIGHT);
     const wchar_t *br[] = { L"-2 darker", L"-1", L"0", L"+1", L"+2", L"+3 lighter" };
@@ -815,7 +955,9 @@ static void build(void)
     SendMessageW(k, CB_ADDSTRING, 0, (LPARAM)L"96 kbit/s");
     SendMessageW(k, CB_ADDSTRING, 0, (LPARAM)L"128 kbit/s");
     SendMessageW(k, CB_ADDSTRING, 0, (LPARAM)L"64 kbit/s");
-    SendMessageW(k, CB_SETCURSEL, cfg.movie_kbps == 128 ? 1 : cfg.movie_kbps == 64 ? 2 : 0, 0);
+    SendMessageW(k, CB_ADDSTRING, 0, (LPARAM)L"AAC (the video's own; PicoTube 1.14)");
+    SendMessageW(k, CB_SETDROPPEDWIDTH, 260, 0);
+    SendMessageW(k, CB_SETCURSEL, cfg.movie_kbps == 128 ? 1 : cfg.movie_kbps == 64 ? 2 : cfg.movie_kbps == 0 ? 3 : 0, 0);
     add(L"BUTTON", L"Also an MP3 (the sound)", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 216, 150, 20, ID_MP3);
     add(L"BUTTON", L"Cut black borders", BS_AUTOCHECKBOX | WS_TABSTOP, 164, 216, 124, 20, ID_BORDERS);
     CheckDlgButton(win, ID_BORDERS, cfg.movie_keep_borders ? BST_UNCHECKED : BST_CHECKED);
@@ -850,17 +992,18 @@ static void build(void)
     CheckDlgButton(win, ID_AUTOSEND, cfg.movie_send ? BST_CHECKED : BST_UNCHECKED);
     HWND lv = add(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, 12, 402, 510, 100, ID_BOX);
     SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
-    static const wchar_t *const cols[] = { L"Name", L"Size", L"Length", L"Screen", L"Sound", L"Limit", L"KB/s", L"State", L"Original" };
-    static const int cw[] = { 200, 70, 52, 90, 70, 110, 66, 140, 260 };
-    for (int c = 0; c < 9; c++)
+    static const wchar_t *const cols[] = { L"Name", L"Size", L"Length", L"Screen", L"Added", L"Sound", L"Limit", L"KB/s", L"State", L"Original" };
+    static const int cw[] = { 200, 70, 52, 90, 76, 70, 110, 66, 140, 260 };
+    for (int c = 0; c < 10; c++)
     {
         LVCOLUMNW co = { LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT };
-        co.fmt = c == 1 || c == 2 || c == 6 ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        co.fmt = c == 1 || c == 2 || c == 7 ? LVCFMT_RIGHT : LVCFMT_LEFT;
         co.cx = S(cw[c]);
         co.pszText = (wchar_t *)cols[c];
         co.iSubItem = c;
         SendMessageW(lv, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&co);
     }
+    sort_arrow();
     add(L"BUTTON", L"Add...", BS_PUSHBUTTON | WS_TABSTOP, 530, 402, 80, 26, ID_BOX_ADD);
     add(L"BUTTON", L"Remove", BS_PUSHBUTTON | WS_TABSTOP, 530, 434, 80, 26, ID_BOX_DEL);
     add(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 12, 508, 598, 18, ID_HINT);
@@ -893,7 +1036,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         switch (LOWORD(wp))
         {
         case ID_RECHECK: recheck(); return 0;
-        case ID_GET_FF: get_ffmpeg(); return 0;
+        case ID_GET_FF: if (tools.ffmpeg.ok && !tools.deno.ok && !tools.node.ok) get_deno(); else get_ffmpeg(); return 0;
         case ID_GET_YT: get_ytdlp(); return 0;
         case ID_BROWSE: browse(); return 0;
         case ID_PASTE: paste(); return 0;
@@ -915,6 +1058,9 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else list_card();
             return 0;
         case ID_BOX_DEL: row_delete(); return 0;
+        case ID_COOKIES:
+            if (HIWORD(wp) == CBN_SELCHANGE) cookies_pick((HWND)lp);
+            return 0;
         case ID_VIEW:
             if (HIWORD(wp) == CBN_SELCHANGE)
             {
@@ -967,6 +1113,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (nh->code == NM_DBLCLK || nh->code == NM_RETURN) { row_open(); return 0; }
+        if (nh->code == LVN_COLUMNCLICK) { sort_by(((NMLISTVIEW *)lp)->iSubItem); return 0; }
         if (nh->code == LVN_KEYDOWN && ((NMLVKEYDOWN *)lp)->wVKey == VK_BACK && view) { int i; for (i = 0; i < n_rows && rows[i].kind != 'u'; i++) { } if (i < n_rows) { LVITEMW it = { 0 }; it.stateMask = it.state = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW(nh->hwndFrom, LVM_SETITEMSTATE, (WPARAM)i, (LPARAM)&it); row_open(); } return 0; }
         if (nh->code == LVN_KEYDOWN && ((NMLVKEYDOWN *)lp)->wVKey == VK_F5) { show_view(); return 0; }
         if (nh->code == LVN_KEYDOWN && ((NMLVKEYDOWN *)lp)->wVKey == VK_DELETE) { SendMessageW(h, WM_COMMAND, ID_BOX_DEL, 0); return 0; }

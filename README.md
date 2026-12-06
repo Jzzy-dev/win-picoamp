@@ -151,6 +151,15 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
     by hand). `/movies/playlists`: `l NAME` each; `/movies/playlist?name=`: its lines for PicoTube,
     `t TAB KIND TAB MS TAB REF TAB TITLE` (p a .PTV in the movie folder, by full path, relative or
     `file:///`; y a YouTube link; u a server's address), then `s N` lines skipped (other files).
+  * **PicoTube 1.14:** bigger pictures (`m=s8x110` ... `s8x133`, `s5x110` ... `s5x133`: each step 10%
+    wider and taller), AAC sound (`k=0`: YouTube's AAC as it is, or made AAC; the movie's 'M' byte 12
+    bit 1), YouTube sign-in (cookies from Firefox or a cookies file) and Deno or Node for yt-dlp.
+    `/movies/list?path=&sort=n|d|s|l|v&from=N&n=K`: the whole folder sorted (name, date added,
+    size, length, the screen), a page of it, then `+ NEXT` when there is more; each movie's
+    `t YYYYMMDD` (when it came into the folder). `/movies/yt/get?...&new=1`: PicoTube's E, made
+    anew with these choices (the preview in History deleted first).
+  * The movie window: an **Added** column, and a click on a column's heading (Name, Size, Length,
+    Screen, Added) sorts by it, again the other way round.
   * The movie window's tick at the card's list: each new movie straight into it, without asking.
   * **Add...** at the card's list: movies (and MP3s) made before, chosen anywhere on the PC. The list
     shows how each was made (its note: the screen, the sound, the WiFi's limit, KB a second).

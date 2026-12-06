@@ -14,6 +14,7 @@ typedef struct
     ptv_tool python;                // only for yt-dlp as a Python module
     ptv_tool ytdlp;                 // for links: yt-dlp.exe, or python -m yt_dlp
     bool ytdlp_module;
+    ptv_tool deno, node;            // YouTube's JavaScript challenge (yt-dlp 2025.11 on): Deno, else Node 20+
 } ptv_tools;
 void ptvconv_check(ptv_tools *t);   // runs them (a second or so)
 // the command line that installs or updates yt-dlp with Python's pip ("": no Python)

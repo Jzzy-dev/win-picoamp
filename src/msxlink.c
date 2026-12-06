@@ -2044,6 +2044,30 @@ static void movies_playlists(sock_t s, const char *what, const char *path)
     free(o.b);
 }
 
+// /movies/list's order: the folders first (by name), then the movies by the key asked
+typedef struct { const sys_dirent *d; ptv_info in; bool got; char key; } mv_ent;
+static int mv_cmp(const void *a, const void *b)
+{
+    const mv_ent *x = a, *y = b;
+    if (x->d->is_dir != y->d->is_dir) return x->d->is_dir ? -1 : 1;
+    if (!x->d->is_dir)
+    {
+        int64_t p = 0, q = 0;           // (the bigger, newer, longer first; the screen: 5 then 8, the bigger box first)
+        switch (x->key)
+        {
+        case 'd': p = y->d->added; q = x->d->added; break;
+        case 's': p = (int64_t)y->d->size; q = (int64_t)x->d->size; break;
+        case 'l': p = y->in.ms; q = x->in.ms; break;
+        case 'v':
+            p = (x->got ? x->in.screen : 99) * 100000LL - (x->got ? x->in.bw * x->in.bh : 0);
+            q = (y->got ? y->in.screen : 99) * 100000LL - (y->got ? y->in.bw * y->in.bh : 0);
+            break;
+        }
+        if (p != q) return p < q ? -1 : 1;
+    }
+    return u_stricmp(x->d->name, y->d->name);
+}
+
 static void movies_folder(sock_t s, const char *what, const char *path, const char *range)
 {
     char rel[1024] = "", full[2048];
@@ -2090,32 +2114,68 @@ static void movies_folder(sock_t s, const char *what, const char *path, const ch
     int n = 0;
     if (!u_stricmp(rel, "History") && !sys_is_dir(full)) sys_mkdir(full);     // (no preview yet: an empty History)
     if (!sys_list_dir(full, &d, &n)) { send_text(s, "404 Not Found", "text/plain", "no such folder\n", 15, NULL); return; }
-    qsort(d, (size_t)n, sizeof *d, name_cmp);
-    outbuf o = { 0 };
-    for (int i = 0; i < n; i++)
+    // (PicoTube 1.14: &sort= n name, d date added, s size, l length, v the screen; &from=, &n=
+    // a page of it, then "+ NEXT" when there is more. Without them: all, by name, as before)
+    char a[16] = "";
+    query(path, "sort", a, sizeof a);
+    char key = a[0] == 'd' || a[0] == 's' || a[0] == 'l' || a[0] == 'v' ? a[0] : 'n';
+    query(path, "from", a, sizeof a);
+    long from = atol(a);
+    a[0] = 0;
+    query(path, "n", a, sizeof a);
+    long page = a[0] ? atol(a) : 0;
+    if (from < 0) from = 0;
+    mv_ent *m = calloc((size_t)(n ? n : 1), sizeof *m);
+    int k = 0;
+    for (int i = 0; m && i < n; i++)
     {
         const char *nm = d[i].name, *dot = strrchr(nm, '.');
-        char line[600];
-        int k;
         if (nm[0] == '.') continue;
-        if (d[i].is_dir) { if (!u_stricmp(nm, "download")) continue; k = snprintf(line, sizeof line, "d %s\n", nm); }
-        else if (dot && !u_stricmp(dot, ".ptv"))
-        {
-            char fp[2600];
-            snprintf(fp, sizeof fp, "%s%s%s", full, full[0] && full[strlen(full) - 1] != '/' && full[strlen(full) - 1] != '\\' ? "/" : "", nm);
-            // and how it was made: "i SCREEN W H SOUND_KBPS LIMIT AVG" (players that do not know it skip it)
-            ptv_info in;
-            FILE *pf = sys_fopen(fp, "rb");
-            bool got = pf && ptvw_info(pf, &in);
-            if (pf) fclose(pf);
-            if (!got) memset(&in, 0, sizeof in);
-            k = snprintf(line, sizeof line, "f %llu %lu %s\n", (unsigned long long)d[i].size, (unsigned long)in.ms, nm);
-            if (got && k > 0 && k < (int)sizeof line - 60)
-                k += snprintf(line + k, sizeof line - (size_t)k, "i %d %d %d %u %u %u\n", in.screen, in.bw, in.bh, in.snd_kbps, in.limit_kbs, in.avg_kbs);
-        }
-        else continue;
-        if (k > 0 && k < (int)sizeof line) ob_add(&o, line, (size_t)k);
+        if (d[i].is_dir) { if (!u_stricmp(nm, "download")) continue; }
+        else if (!dot || u_stricmp(dot, ".ptv")) continue;
+        mv_ent *e = &m[k++];
+        e->d = &d[i];
+        e->key = key;
+        if (d[i].is_dir) continue;
+        char fp[2600];
+        snprintf(fp, sizeof fp, "%s%s%s", full, full[0] && full[strlen(full) - 1] != '/' && full[strlen(full) - 1] != '\\' ? "/" : "", nm);
+        FILE *pf = sys_fopen(fp, "rb");
+        e->got = pf && ptvw_info(pf, &e->in);
+        if (pf) fclose(pf);
+        if (!e->got) memset(&e->in, 0, sizeof e->in);
     }
+    if (m) qsort(m, (size_t)k, sizeof *m, mv_cmp);
+    outbuf o = { 0 };
+    long to = page > 0 && from + page < k ? from + page : k;
+    for (long i = from; m && i < to; i++)
+    {
+        const mv_ent *e = &m[i];
+        char line[700];
+        int q;
+        if (e->d->is_dir) q = snprintf(line, sizeof line, "d %s\n", e->d->name);
+        else
+        {
+            q = snprintf(line, sizeof line, "f %llu %lu %s\n", (unsigned long long)e->d->size, (unsigned long)e->in.ms, e->d->name);
+            // and how it was made: "i SCREEN W H SOUND_KBPS LIMIT AVG" (players that do not know it skip it)
+            if (e->got && q > 0 && q < (int)sizeof line - 60)
+                q += snprintf(line + q, sizeof line - (size_t)q, "i %d %d %d %u %u %u\n", e->in.screen, e->in.bw, e->in.bh, e->in.snd_kbps, e->in.limit_kbs, e->in.avg_kbs);
+            // when it came: "t YYYYMMDD" (the PC's own day)
+            if (e->d->added > 0 && q > 0 && q < (int)sizeof line - 20)
+            {
+                time_t t = (time_t)e->d->added;
+                struct tm tm;
+#ifdef _WIN32
+                localtime_s(&tm, &t);
+#else
+                localtime_r(&t, &tm);
+#endif
+                q += snprintf(line + q, sizeof line - (size_t)q, "t %04d%02d%02d\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+            }
+        }
+        if (q > 0 && q < (int)sizeof line) ob_add(&o, line, (size_t)q);
+    }
+    if (page > 0 && to < k) { char l[32]; int q = snprintf(l, sizeof l, "+ %ld\n", to); ob_add(&o, l, (size_t)q); }
+    free(m);
     sys_free_dir(d, n);
     send_text(s, "200 OK", "text/plain; charset=utf-8", o.b ? o.b : "", o.len, NULL);
     free(o.b);
@@ -2447,30 +2507,58 @@ static void yt_bridge(sock_t s, const char *what, const char *path, const char *
         char v[16];
         u_copy(j.mode, sizeof j.mode, cfg.movie_mode);
         v[0] = 0; query(path, "m", v, sizeof v);
-        if (!strcmp(v, "s8") || !strcmp(v, "s5") || !strcmp(v, "s5l")) u_copy(j.mode, sizeof j.mode, v);
+        { int sc_, bw_, bh_; if (ptvw_mode(v, &sc_, &bw_, &bh_)) u_copy(j.mode, sizeof j.mode, v); }
         j.bright = cfg.movie_bright;
         v[0] = 0; query(path, "b", v, sizeof v);
         if (v[0] && atoi(v) >= -2 && atoi(v) <= 3) j.bright = atoi(v);
         j.kbps = 96;                        // (128 cracks over the cartridge's WiFi)
         v[0] = 0; query(path, "k", v, sizeof v);
         if (atoi(v) == 64 || atoi(v) == 96 || atoi(v) == 128) j.kbps = atoi(v);
+        else if (!strcmp(v, "0") || !strcmp(v, "aac")) j.kbps = 0;      // (AAC: the video's own, PicoTube 1.14)
         j.max_kbs = cfg.movie_wifi == 48 ? 48 : 64;   // (it plays over the WiFi: always a limit)
         v[0] = 0; query(path, "p", v, sizeof v);
         j.preview = v[0] == '1';
         v[0] = 0; query(path, "r", v, sizeof v);
         if (atoi(v) >= 24 && atoi(v) <= 72) j.max_kbs = atoi(v);
         else if (!strcmp(v, "0")) j.max_kbs = 0;        // (MAX: no limit, e.g. over the USB cable)
+        // new=1: PicoTube's E, made anew with these choices (PicoTube 1.14): the preview made
+        // before goes out of History (a kept one in the movie folder stays), one being made of
+        // it stops
+        v[0] = 0; query(path, "new", v, sizeof v);
+        bool anew = v[0] == '1';
         static char last[80];
+        if (anew)
+        {
+            if (ptvconv_busy() && !strcmp(st.id, id))
+            {
+                ptvconv_cancel();
+                for (int i = 0; i < 100 && ptvconv_busy(); i++) sys_sleep_ms(50);
+                if (ptvconv_busy()) { const char *e = "e THE PC IS STILL STOPPING IT\n"; send_text(s, "200 OK", "text/plain", e, strlen(e), NULL); return; }
+            }
+            char old[1100];
+            if (idx_lookup(id, old, sizeof old) && in_history(old))
+            {
+                for (int i = 0; i < 60 && streams; i++) sys_sleep_ms(50);    // (PicoTube stopped it: its stream ends)
+                if (sys_delete(old)) hlog("made anew (E): deleted %s", old);
+                else hlog("made anew (E): cannot delete %s (error %lu)", old, last_err());
+            }
+            idx_set(id, "");
+            last[0] = 0;
+            ptvconv_state(&st);
+        }
         char now_[80];
         snprintf(now_, sizeof now_, "%s %s %d %d %d %d", id, j.mode, j.bright, j.kbps, j.max_kbs, j.preview);
         char before[1100];
-        if (j.preview && !ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id)) && idx_lookup(id, before, sizeof before))
+        if (j.preview && !anew && !ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id)) && idx_lookup(id, before, sizeof before))
         {
             // made before (the last 5 previews, or kept): it plays at once
             ptv_info in;
             FILE *pf = sys_fopen(before, "rb");
             bool got = pf && ptvw_info(pf, &in);
             if (pf) fclose(pf);
+            // (the test build: only one of the same size; another size is made anew)
+            int sc_, bw_, bh_;
+            if (got && ptvw_mode(j.mode, &sc_, &bw_, &bh_) && (in.screen != sc_ || in.bw != bw_ || in.bh != bh_ || in.aac != (j.kbps == 0))) goto make_new;
             char nm[96];
             snprintf(nm, sizeof nm, "%s", base_of(before));
             char *dot = strrchr(nm, '.');
@@ -2480,6 +2568,7 @@ static void yt_bridge(sock_t s, const char *what, const char *path, const char *
             send_text(s, "200 OK", "text/plain", "ok p\n", 5, NULL);
             return;
         }
+    make_new:;
         if (!ptvconv_busy() && !(st.phase == PTV_DONE && !strcmp(st.id, id) && !strcmp(last, now_)))
         {
             snprintf(last, sizeof last, "%s", now_);

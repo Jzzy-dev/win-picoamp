@@ -20,7 +20,8 @@ uint32_t    sys_millis(void);
 int64_t     sys_unix_time(void);
 
 // a folder's entries; is_dir set for folders. Returns false if it cannot be read.
-typedef struct { char *name; bool is_dir; uint64_t size; } sys_dirent;
+// added: when it came into the folder (Windows: its creation there; elsewhere: its last change), Unix seconds
+typedef struct { char *name; bool is_dir; uint64_t size; int64_t added; } sys_dirent;
 bool  sys_list_dir(const char *path, sys_dirent **out, int *count);
 void  sys_free_dir(sys_dirent *d, int count);
 bool  sys_is_dir(const char *path);

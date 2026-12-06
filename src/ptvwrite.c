@@ -8,6 +8,13 @@ bool ptvw_mode(const char *n, int *screen, int *bw, int *bh)
     if (!strcmp(n, "s8")) { *screen = 8; *bw = 128; *bh = 106; return true; }
     if (!strcmp(n, "s5")) { *screen = 5; *bw = 128; *bh = 106; return true; }
     if (!strcmp(n, "s5l")) { *screen = 5; *bw = 192; *bh = 144; return true; }
+    // (a test: bigger pictures, each step 10% wider and taller; PicoTube's "BIG" firmware plays them)
+    if (!strcmp(n, "s8x110")) { *screen = 8; *bw = 140; *bh = 116; return true; }
+    if (!strcmp(n, "s8x121")) { *screen = 8; *bw = 156; *bh = 128; return true; }
+    if (!strcmp(n, "s8x133")) { *screen = 8; *bw = 172; *bh = 140; return true; }
+    if (!strcmp(n, "s5x110")) { *screen = 5; *bw = 212; *bh = 158; return true; }
+    if (!strcmp(n, "s5x121")) { *screen = 5; *bw = 232; *bh = 174; return true; }
+    if (!strcmp(n, "s5x133")) { *screen = 5; *bw = 252; *bh = 192; return true; }
     return false;
 }
 
@@ -22,7 +29,7 @@ static void packet(ptvw *p, uint8_t type, const uint8_t *b, size_t n)
 }
 
 bool ptvw_open(ptvw *p, const char *path, int screen, int bw, int bh, double fps,
-               uint32_t total, unsigned key_ms, const char *title, int bright, int still, bool sound)
+               uint32_t total, unsigned key_ms, const char *title, int bright, int still, int sound)
 {
     memset(p, 0, sizeof *p);
     if (fps <= 0 || (screen != 5 && screen != 8)) return false;
@@ -38,7 +45,8 @@ bool ptvw_open(ptvw *p, const char *path, int screen, int bw, int bh, double fps
     m[4] = (uint8_t)f100; m[5] = (uint8_t)(f100 >> 8);
     m[6] = (uint8_t)total; m[7] = (uint8_t)(total >> 8); m[8] = (uint8_t)(total >> 16); m[9] = (uint8_t)(total >> 24);
     m[10] = (uint8_t)p->key_ms; m[11] = (uint8_t)(p->key_ms >> 8);
-    m[12] = sound ? 1 : 0;
+    m[12] = (uint8_t)(sound & (PTVW_SOUND | PTVW_SOUND_AAC));
+    p->aac = (sound & PTVW_SOUND_AAC) != 0;
     m[13] = (uint8_t)PTV_AHEAD_MS; m[14] = (uint8_t)(PTV_AHEAD_MS >> 8);
     if (tl) memcpy(m + 15, title, tl);
     p->total = total;
@@ -101,10 +109,33 @@ static size_t mp3_frame(FILE *f, uint8_t *b, size_t cap, unsigned *samples, unsi
     return 0;
 }
 
+// the next AAC (ADTS) frame into b (its length; 0: the end), its samples and rate
+static size_t adts_frame(FILE *f, uint8_t *b, size_t cap, unsigned *samples, unsigned *rate)
+{
+    static const unsigned sr[13] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+    for (int tries = 0; tries < 65536; tries++)
+    {
+        int c = fgetc(f);
+        if (c == EOF) return 0;
+        if (c != 0xFF) continue;
+        uint8_t h[7] = { 0xFF };
+        if (fread(h + 1, 1, 6, f) != 6) return 0;
+        unsigned si = (h[2] >> 2) & 15, len = ((unsigned)(h[3] & 3) << 11) | ((unsigned)h[4] << 3) | (h[5] >> 5);
+        if ((h[1] & 0xF6) != 0xF0 || si > 12 || len < 7 || len > cap)
+        { fseek(f, -6, SEEK_CUR); continue; }               // not an ADTS frame's head
+        memcpy(b, h, 7);
+        if (fread(b + 7, 1, len - 7, f) != len - 7) return 0;
+        *samples = 1024u * ((h[6] & 3u) + 1u);
+        *rate = sr[si];
+        return len;
+    }
+    return 0;
+}
+
 // 'A' packets up to the time "upto" (ms)
 static void sound_upto(ptvw *p, double upto)
 {
-    uint8_t a[4 + 4 * 1441];
+    uint8_t a[4 + 4 * 2048];
     while (p->mp3 && !p->a_end && p->a_ms <= upto)
     {
         uint32_t at = pos(p), ms = (uint32_t)(p->a_ms + 0.5);
@@ -114,7 +145,7 @@ static void sound_upto(ptvw *p, double upto)
         for (int i = 0; i < 4; i++)
         {
             unsigned spf, rate;
-            size_t k = mp3_frame(p->mp3, a + n, sizeof a - n, &spf, &rate);
+            size_t k = p->aac ? adts_frame(p->mp3, a + n, sizeof a - n, &spf, &rate) : mp3_frame(p->mp3, a + n, sizeof a - n, &spf, &rate);
             if (!k) { p->a_end = true; break; }
             n += k;
             p->a_ms += spf * 1000.0 / rate;
@@ -200,6 +231,7 @@ bool ptvw_info(FILE *f, ptv_info *i)
     size_t ml = (size_t)h[5] | (size_t)h[6] << 8;
     const uint8_t *m = h + 7;
     i->screen = m[1]; i->bw = m[2]; i->bh = m[3];
+    i->aac = ml >= 13 && (m[12] & PTVW_SOUND_AAC);
     i->ms = (uint32_t)m[6] | (uint32_t)m[7] << 8 | (uint32_t)m[8] << 16 | (uint32_t)m[9] << 24;
     const uint8_t *q = h + 7 + ml;
     if (7 + ml + 3 + 8 <= n && q[0] == 'N' && q[1] >= 8 && q[3] == 1)

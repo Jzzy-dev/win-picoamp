@@ -19,6 +19,7 @@ typedef struct
     char   sing_dir[1024];   // PicoSing's songs on this PC ("": the music folder)
     char   movie_dir[1024];  // PicoTube's converted movies ("": Videos\PicoTube)
     char   movie_mode[8];    // s8, s5, s5l
+    char   movie_cookies[1100];  // YouTube's sign-in for yt-dlp: "" none, "firefox" (its cookies), or a cookies.txt
     int    movie_bright;     // -2 .. 3
     int    movie_kbps;       // the sound inside the movie: 128, 96, 64
     bool   movie_mp3;        // also NAME.MP3, the sound alone
