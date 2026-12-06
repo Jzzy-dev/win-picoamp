@@ -101,6 +101,9 @@ bool sys_list_dir(const char *path, sys_dirent **out, int *count)
         e->name = narrow(fd.cFileName);
         e->is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         e->size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        // (a copy into the folder is "created" then; its last change stays the original's)
+        uint64_t ft = ((uint64_t)fd.ftCreationTime.dwHighDateTime << 32) | fd.ftCreationTime.dwLowDateTime;
+        e->added = ft > 116444736000000000ull ? (int64_t)((ft - 116444736000000000ull) / 10000000ull) : 0;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return true;
@@ -352,6 +355,7 @@ bool sys_list_dir(const char *path, sys_dirent **out, int *count)
         e->name = strdup(de->d_name);
         e->is_dir = S_ISDIR(st.st_mode);
         e->size = (uint64_t)st.st_size;
+        e->added = (int64_t)st.st_mtime;
     }
     closedir(d);
     return true;

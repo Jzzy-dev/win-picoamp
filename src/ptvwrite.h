@@ -38,6 +38,7 @@ typedef struct
     uint32_t a_hist_ms[64], a_hist_pos[64];   // recent 'A' packets: where each starts
     int      a_hist;
     bool     a_end;
+    bool     aac;                   // the sound's frames: AAC (ADTS)
     uint32_t *k_ms, *k_pos;
     int      keys;
     // the data rate's limit (ptvw_limit): over it, the picture before is kept
@@ -54,7 +55,9 @@ typedef struct
 // screen 5 / 8, the box (128 x 106; SCREEN 5 large 192 x 144); sound: the
 // movie has its sound inside (ptvw_sound before the first picture)
 bool ptvw_open(ptvw *p, const char *path, int screen, int box_w, int box_h, double fps,
-               uint32_t total_ms, unsigned key_ms, const char *title, int bright, int still, bool sound);
+               uint32_t total_ms, unsigned key_ms, const char *title, int bright, int still, int sound);
+#define PTVW_SOUND     1                // (ptvw_open's sound: inside the movie; ptvw_sound gives it)
+#define PTVW_SOUND_AAC 2                // (its frames AAC's ADTS frames, not MP3's)
 // the sound: an MP3 file (constant frames, no ID3 needed; tags are skipped)
 bool ptvw_sound(ptvw *p, const char *mp3_path);
 // the next picture, RGB w x h (vs_fit's size for the box)
@@ -76,6 +79,7 @@ typedef struct
 {
     uint32_t ms;
     int      screen, bw, bh;
+    bool     aac;                   // its sound AAC
     bool     note;                  // the rest from its note
     unsigned snd_kbps, limit_kbs, avg_kbs;
     int      bright;

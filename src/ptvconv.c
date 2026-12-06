@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "sys.h"
 #include "util.h"
+#include "config.h"
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
@@ -53,12 +54,29 @@ void ptvconv_check(ptv_tools *t)
         }
     }
     if (!t->ytdlp.ok) t->ytdlp.path[0] = 0;
+    // a JavaScript program for YouTube's challenge: Deno (yt-dlp's first choice), else Node 20+
+    if (proc_which("deno", t->deno.path, sizeof t->deno.path)) ask(&t->deno, "--version");
+    if (!t->deno.ok) t->deno.path[0] = 0;
+    if (proc_which("node", t->node.path, sizeof t->node.path)) ask(&t->node, "--version");
+    if (t->node.ok && atoi(t->node.version + (t->node.version[0] == 'v')) < 20) { t->node.ok = false; snprintf(t->node.version, sizeof t->node.version, "too old (20 or newer)"); }
+    if (!t->node.ok) t->node.path[0] = 0;
+}
+
+// yt-dlp's JavaScript program for YouTube (the one found: named, so it is used)
+static int js_args(const ptv_tools *t, const char **argv, int a, char *buf, size_t n)
+{
+    if (t->deno.ok) snprintf(buf, n, "deno:%s", t->deno.path);
+    else if (t->node.ok) snprintf(buf, n, "node:%s", t->node.path);
+    else return a;
+    argv[a++] = "--js-runtimes";
+    argv[a++] = buf;
+    return a;
 }
 
 void ptvconv_pip_cmd(const ptv_tools *t, char *out, int n)
 {
     if (!t->python.ok) { out[0] = 0; return; }
-    snprintf(out, (size_t)n, "\"%s\" -m pip install -U yt-dlp", t->python.path);
+    snprintf(out, (size_t)n, "\"%s\" -m pip install -U \"yt-dlp[default]\"", t->python.path);    // ([default]: with yt-dlp-ejs, for YouTube's JavaScript)
 }
 
 // ------------------------------------------------------------------ names
@@ -157,6 +175,19 @@ static int finish(proc *p)
     return proc_wait(p);
 }
 
+// YouTube's sign-in for yt-dlp (cfg.movie_cookies): Firefox's cookies, or a cookies.txt
+static int cookie_args(const char **argv, int a)
+{
+    if (!u_stricmp(cfg.movie_cookies, "firefox")) { argv[a++] = "--cookies-from-browser"; argv[a++] = "firefox"; }
+    else if (cfg.movie_cookies[0]) { argv[a++] = "--cookies"; argv[a++] = cfg.movie_cookies; }
+    return a;
+}
+
+// yt-dlp's error, said for the people at the MSX and the PC: YouTube's bot check wants a sign-in
+static bool wants_sign_in(const char *e) { return strstr(e, "Sign in to confirm") || strstr(e, "not a bot") || strstr(e, "cookies"); }
+#define SIGN_IN_MSG (cfg.movie_cookies[0] ? "YouTube still asks for a sign-in: sign in to YouTube in Firefox again (or a new cookies.txt)" \
+                                         : "YouTube asks for a sign-in: PicoAmp's movie window, YouTube sign-in (Firefox or cookies.txt)")
+
 // yt-dlp: the link to a video file in dir; its title. false: failed (msg says)
 static bool download(const char *link, const char *dir, char *file, size_t fn, char *title, size_t tn)
 {
@@ -171,10 +202,13 @@ static bool download(const char *link, const char *dir, char *file, size_t fn, c
     int a = 0;
     argv[a++] = tools.ytdlp.path;
     if (tools.ytdlp_module) { argv[a++] = "-m"; argv[a++] = "yt_dlp"; }
+    a = cookie_args(argv, a);
+    char js[1100];
+    a = js_args(&tools, argv, a, js, sizeof js);
     const char *rest[] = {
         "--newline", "--no-playlist", "--no-part", "--encoding", "utf-8",
         // small is enough: the MSX shows 128 x 106 at most (192 x 144 in S5 large)
-        "-f", "bv*[height<=360]+ba/b[height<=360]/wv*+ba/w",
+        "-f", "bv*[height<=360]+ba[ext=m4a]/bv*[height<=360]+ba/b[height<=360]/wv*+ba/w",   // (the sound: YouTube's AAC first)
         "--merge-output-format", "mkv", "--ffmpeg-location", ffdir,
         "--no-simulate", "--print", "before_dl:TITLE %(title)s", "--print", "after_move:FILE %(filepath)s",
         "-o", tmpl, "--", link, NULL };
@@ -183,9 +217,21 @@ static bool download(const char *link, const char *dir, char *file, size_t fn, c
     proc *p = run(argv, true);
     if (!p) { set(-1, -1, "yt-dlp does not start"); return false; }
     char line[1200], last_err[300] = "";
+    bool no_js = false;
     file[0] = title[0] = 0;
+    // (all it says, in yt-dlp.log beside picoamp.ini: when it fails, what YouTube did)
+    char lp[1100];
+    snprintf(lp, sizeof lp, "%s" SLASH "yt-dlp.log", sys_config_dir());
+    FILE *lf = sys_fopen(lp, "wb");
+    if (lf)
+    {
+        fprintf(lf, "yt-dlp %s\r\n", tools.ytdlp.version);
+        for (int i = 0; argv[i]; i++) fprintf(lf, i ? " %s" : "%s", argv[i]);
+        fprintf(lf, "\r\n\r\n");
+    }
     while (proc_line(p, line, sizeof line))
     {
+        if (lf && strncmp(line, "[download] ", 11)) fprintf(lf, "%s\r\n", line);
         if (!strncmp(line, "TITLE ", 6)) snprintf(title, tn, "%s", line + 6);
         else if (!strncmp(line, "FILE ", 5)) snprintf(file, fn, "%s", line + 5);
         else if (!strncmp(line, "[download]", 10))
@@ -199,19 +245,27 @@ static bool download(const char *link, const char *dir, char *file, size_t fn, c
             }
         }
         else if (!strncmp(line, "ERROR", 5)) snprintf(last_err, sizeof last_err, "%s", line);
+        else if (strstr(line, "No supported JavaScript runtime")) no_js = true;
     }
     int code = finish(p);
+    if (lf) { fprintf(lf, "\r\n(yt-dlp ended: %d)\r\n", code); fclose(lf); }
     if (cancel) return false;
     if (code || !file[0] || !sys_file_exists(file))
     {
-        set(-1, -1, "yt-dlp: %s", last_err[0] ? last_err : "it did not fetch the video");
+        if (wants_sign_in(last_err)) set(-1, -1, "%s", SIGN_IN_MSG);
+        else if ((no_js || strstr(last_err, "Requested format is not available")) && !tools.deno.ok && !tools.node.ok)
+            set(-1, -1, "YouTube needs Deno for yt-dlp now: PicoAmp's movie window, Get Deno");
+        else if (strstr(last_err, "Requested format is not available"))
+            set(-1, -1, "yt-dlp found no video to fetch: PicoAmp's movie window, Update yt-dlp");
+        else set(-1, -1, "yt-dlp: %s", last_err[0] ? last_err : "it did not fetch the video");
         return false;
     }
     if (!title[0]) snprintf(title, tn, "movie");
     return true;
 }
 
-typedef struct { int w, h; double dur; bool audio; int sw, sh, sn, sd; int cw, ch, cx, cy; } probe_t;
+typedef struct { int w, h; double dur; bool audio; int sw, sh, sn, sd; int cw, ch, cx, cy; char acodec[16], aprof[24]; int arate, ach; } probe_t;
+// (acodec, aprof, arate, ach: the sound's codec, profile, sample rate, channels)
 // (w, h: as shown; sw, sh: as stored, sn:sd its pixels' shape; cw ch cx cy: the part
 // without black borders, as stored, cw 0: the whole)
 static bool probe(const char *src, probe_t *pr)
@@ -237,12 +291,19 @@ static bool probe(const char *src, probe_t *pr)
     pr->sn = sn;
     pr->sd = sd;
     pr->w = pr->w * sn / sd;                 // (as it is shown)
-    const char *aa[] = { tools.ffprobe.path, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type",
-                         "-of", "default=nw=1:nk=1", src, NULL };
+    const char *aa[] = { tools.ffprobe.path, "-v", "error", "-select_streams", "a:0", "-show_entries",
+                         "stream=codec_type,codec_name,profile,sample_rate,channels", "-of", "default=nw=1", src, NULL };
     p = run(aa, false);
     if (p)
     {
-        while (proc_line(p, line, sizeof line)) if (!strcmp(line, "audio")) pr->audio = true;
+        while (proc_line(p, line, sizeof line))
+        {
+            if (!strcmp(line, "codec_type=audio")) pr->audio = true;
+            else if (!strncmp(line, "codec_name=", 11)) snprintf(pr->acodec, sizeof pr->acodec, "%s", line + 11);
+            else if (!strncmp(line, "profile=", 8)) snprintf(pr->aprof, sizeof pr->aprof, "%s", line + 8);
+            else if (!strncmp(line, "sample_rate=", 12)) pr->arate = atoi(line + 12);
+            else if (!strncmp(line, "channels=", 9)) pr->ach = atoi(line + 9);
+        }
         finish(p);
     }
     return true;
@@ -306,9 +367,19 @@ static bool pictures(const char *src, const probe_t *pr, const char *out, const 
     const char *av[] = { tools.ffmpeg.path, "-v", "error", "-nostdin", "-i", src, "-an", "-vf", vf,
                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-", NULL };
     ptvw pw;
-    if (!ptvw_open(&pw, out, screen, bw, bh, fps, (uint32_t)(pr->dur * 1000), 5000, title, job.bright, job.still, sound_mp3 != NULL))
+    bool aac = sound_mp3 && job.kbps == 0;
+    if (!ptvw_open(&pw, out, screen, bw, bh, fps, (uint32_t)(pr->dur * 1000), 5000, title, job.bright, job.still,
+                   sound_mp3 ? (aac ? PTVW_SOUND | PTVW_SOUND_AAC : PTVW_SOUND) : 0))
     { set(-1, -1, "Cannot write %s", out); return false; }
-    ptvw_note(&pw, sound_mp3 ? ptvw_mp3_kbps(sound_mp3) : 0, job.max_kbs > 0 ? (unsigned)job.max_kbs : 0, job.bright);
+    unsigned snd_kbps = 0;
+    if (aac && pr->dur > 0)
+    {
+        // (AAC's rate: its bytes over the length)
+        FILE *af = sys_fopen(sound_mp3, "rb");
+        if (af) { fseek(af, 0, SEEK_END); snd_kbps = (unsigned)(ftell(af) * 8.0 / pr->dur / 1000.0 + 0.5); fclose(af); }
+    }
+    else if (sound_mp3) snd_kbps = ptvw_mp3_kbps(sound_mp3);
+    ptvw_note(&pw, snd_kbps, job.max_kbs > 0 ? (unsigned)job.max_kbs : 0, job.bright);
     if (ptvconv_is_link(job.src)) ptvw_source(&pw, job.src);       // (the original's link: the lists open it)
     if (sound_mp3 && !ptvw_sound(&pw, sound_mp3)) { ptvw_close(&pw); set(-1, -1, "Cannot read the sound"); return false; }
     if (job.max_kbs > 0) ptvw_limit(&pw, (unsigned)job.max_kbs);
@@ -360,6 +431,14 @@ static bool pictures(const char *src, const probe_t *pr, const char *out, const 
     return ok;
 }
 
+// AAC as the movie's sound (job.kbps 0): the video's own when it is AAC-LC the cartridge
+// plays (YouTube's m4a: 128 kbit/s, 44.1 kHz), as it is: no second loss, no encoding
+static bool aac_as_is(const probe_t *pr)
+{
+    return !strcmp(pr->acodec, "aac") && (!pr->aprof[0] || !strcmp(pr->aprof, "LC")) &&
+           (pr->arate == 44100 || pr->arate == 48000 || pr->arate == 32000) && pr->ach >= 1 && pr->ach <= 2;
+}
+
 static bool sound(const char *src, const probe_t *pr, const char *out)
 {
     char kb[16];
@@ -368,7 +447,13 @@ static bool sound(const char *src, const probe_t *pr, const char *out)
     const char *av[] = { tools.ffmpeg.path, "-v", "error", "-nostdin", "-y", "-i", src, "-vn", "-ac", "2", "-ar", "44100",
                          "-c:a", "libmp3lame", "-b:a", kb, "-id3v2_version", "0", "-write_xing", "0", "-f", "mp3",
                          "-progress", "pipe:1", "-nostats", out, NULL };
-    proc *p = run(av, false);
+    // AAC: ADTS frames, the video's own (copied), else made at 128 kbit/s
+    const char *copy[] = { tools.ffmpeg.path, "-v", "error", "-nostdin", "-y", "-i", src, "-vn", "-c:a", "copy", "-f", "adts",
+                           "-progress", "pipe:1", "-nostats", out, NULL };
+    const char *enc[] = { tools.ffmpeg.path, "-v", "error", "-nostdin", "-y", "-i", src, "-vn", "-ac", "2", "-ar", "44100",
+                          "-c:a", "aac", "-b:a", "128k", "-f", "adts", "-progress", "pipe:1", "-nostats", out, NULL };
+    bool aac = job.kbps == 0;
+    proc *p = run(aac ? (aac_as_is(pr) ? copy : enc) : av, false);
     if (!p) return false;
     char line[256];
     while (proc_line(p, line, sizeof line))
@@ -378,7 +463,7 @@ static bool sound(const char *src, const probe_t *pr, const char *out)
             set(-1, (int)(t * 100 / pr->dur), "Sound: %d:%02d of %d:%02d", (int)t / 60, (int)t % 60, (int)pr->dur / 60, (int)pr->dur % 60);
         }
     int code = finish(p);
-    if (!cancel && code) set(-1, -1, "ffmpeg could not make the sound (MP3)");
+    if (!cancel && code) set(-1, -1, aac ? "ffmpeg could not make the sound (AAC)" : "ffmpeg could not make the sound (MP3)");
     return !cancel && !code;
 }
 
@@ -445,7 +530,7 @@ static int job_main(void *arg)
     }
     set(PTV_PICTURES, 0, "Pictures ...");
     if (!pictures(src, &pr, part_v, name, pr.audio ? part_a : NULL)) goto out;
-    bool keep = pr.audio && job.keep_mp3;
+    bool keep = pr.audio && job.keep_mp3 && job.kbps != 0;     // (an .MP3 beside it: not of AAC)
     if (!proc_rename(part_v, ptv) || (keep && !proc_rename(part_a, mp3))) { set(-1, -1, "Cannot write %s", ptv); goto out; }
     if (!keep) sys_delete(mp3);             // (an older one's: the movie has its sound)
     sys_lock(lock);
@@ -559,6 +644,7 @@ int ptvconv_search(const char *q, int page, int max, char *out, int n, char *err
     int a = 0;
     argv[a++] = t.ytdlp.path;
     if (t.ytdlp_module) { argv[a++] = "-m"; argv[a++] = "yt_dlp"; }
+    a = cookie_args(argv, a);
     const char *rest[] = { "--flat-playlist", "--no-warnings", "--encoding", "utf-8", "-I", cnt,
                            "--print", "ITEM %(id)s\t%(duration)s\t%(title)s", "--", what, NULL };
     for (int i = 0; rest[i]; i++) argv[a++] = rest[i];
@@ -569,6 +655,7 @@ int ptvconv_search(const char *q, int page, int max, char *out, int n, char *err
     int k = 0, o = 0;
     while (proc_line(p, line, sizeof line))
     {
+        if (!strncmp(line, "ERROR", 5) && !err[0] && wants_sign_in(line)) snprintf(err, (size_t)en, cfg.movie_cookies[0] ? "YOUTUBE STILL ASKS FOR A SIGN-IN: FIREFOX'S AGAIN" : "YOUTUBE ASKS FOR A SIGN-IN: PICOAMP, YOUTUBE SIGN-IN");
         if (!strncmp(line, "ERROR", 5) && !err[0])
         {
             char e[80];

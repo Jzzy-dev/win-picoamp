@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "config.h"
+#include "ptvwrite.h"
 #include "sys.h"
 #include "util.h"
 
@@ -29,6 +30,7 @@ static void defaults(void)
     cfg.mk_refresh = 60;
     cfg.msx_port = 8765;
     cfg.msx_kbps = 160;
+    cfg.movie_kbps = 96;                // (0 is AAC: never by default)
     cfg.sonos_bars = true;
 }
 
@@ -137,7 +139,8 @@ void config_load(void)
         else if (!u_stricmp(k, "movies")) u_copy(cfg.movie_dir, sizeof cfg.movie_dir, v);
         else if (!u_stricmp(k, "movie_mode")) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, v);
         else if (!u_stricmp(k, "movie_bright")) cfg.movie_bright = atoi(v);
-        else if (!u_stricmp(k, "movie_sound")) cfg.movie_kbps = atoi(v);   // (the old movie_kbps: 128 too often, now 96)
+        else if (!u_stricmp(k, "youtube_cookies")) u_copy(cfg.movie_cookies, sizeof cfg.movie_cookies, v);
+        else if (!u_stricmp(k, "movie_sound")) cfg.movie_kbps = !u_stricmp(v, "aac") ? 0 : atoi(v);   // (the old movie_kbps: 128 too often, now 96)
         else if (!u_stricmp(k, "movie_mp3")) cfg.movie_mp3 = yes(v);
         else if (!u_stricmp(k, "movie_send")) cfg.movie_send = yes(v);
         else if (!u_stricmp(k, "movie_borders")) cfg.movie_keep_borders = !u_stricmp(v, "keep");
@@ -146,9 +149,9 @@ void config_load(void)
     free(text);
     if (cfg.msx_port < 1 || cfg.msx_port > 65535) cfg.msx_port = 8765;
     if (cfg.msx_kbps != 128 && cfg.msx_kbps != 192 && cfg.msx_kbps != 112 && cfg.msx_kbps != 96) cfg.msx_kbps = 160;
-    if (strcmp(cfg.movie_mode, "s5") && strcmp(cfg.movie_mode, "s5l")) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, "s8");
+    { int sc_, bw_, bh_; if (!ptvw_mode(cfg.movie_mode, &sc_, &bw_, &bh_)) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, "s8"); }
     if (cfg.movie_bright < -2 || cfg.movie_bright > 3) cfg.movie_bright = 0;
-    if (cfg.movie_kbps != 128 && cfg.movie_kbps != 64) cfg.movie_kbps = 96;
+    if (cfg.movie_kbps != 128 && cfg.movie_kbps != 64 && cfg.movie_kbps != 0) cfg.movie_kbps = 96;
     if (cfg.movie_wifi != -1 && cfg.movie_wifi != 48) cfg.movie_wifi = 64;
     if (cfg.volume < 0) cfg.volume = 0;
     if (cfg.volume > 100) cfg.volume = 100;
@@ -246,14 +249,17 @@ void config_save(void)
             "usdb_user = %s\r\nusdb_pass = %s\r\nkaraoke = %s\r\n"
             "\r\n[picotube]\r\n"
             "; movies: where the movie window (V) saves converted movies (empty: Videos\\PicoTube);\r\n"
-            "; movie_mode: s8, s5 or s5l; movie_bright: -2 .. 3; movie_sound: the sound in the movie, kbit/s (96; 128 can crack over WiFi; 64);\r\n"
+            "; movie_mode: s8, s5 or s5l; movie_bright: -2 .. 3; movie_sound: the sound in the movie, MP3 kbit/s (96; 128 can crack over WiFi; 64)\r\n"
+            ";  or aac (the video's own AAC as it is, else AAC 128 kbit/s; PicoTube 1.14);\r\n"
             "; movie_mp3: also NAME.MP3, the sound alone; movie_wifi: at most so many KB a second, pictures\r\n"
             "; and sound (64; 48 for a weak WiFi; off: no limit, for the card only); movie_send: each new movie\r\n"
             "; into the card's list without asking; movie_borders: cut (black borders in a video, e.g. a 4:3 film in\r\n"
             "; 16:9, cut away first: it fills more of the MSX's box) or keep\r\n"
-            "movies = %s\r\nmovie_mode = %s\r\nmovie_bright = %d\r\nmovie_sound = %d\r\nmovie_mp3 = %s\r\nmovie_wifi = %s\r\nmovie_send = %s\r\nmovie_borders = %s\r\n",
+            "; youtube_cookies: when YouTube asks to sign in (\"not a bot\"): firefox (the cookies of a Firefox signed in\r\n"
+            ";  to YouTube; Chrome and Edge lock theirs), or a cookies.txt file's path; empty: none\r\n"
+            "movies = %s\r\nmovie_mode = %s\r\nmovie_bright = %d\r\nmovie_sound = %s\r\nmovie_mp3 = %s\r\nmovie_wifi = %s\r\nmovie_send = %s\r\nmovie_borders = %s\r\nyoutube_cookies = %s\r\n",
             cfg.sonos_ip, cfg.sonos_bars ? "on" : "off", cfg.usdb_user, cfg.usdb_pass, cfg.sing_dir,
-            cfg.movie_dir, cfg.movie_mode, cfg.movie_bright, cfg.movie_kbps, cfg.movie_mp3 ? "on" : "off",
-            cfg.movie_wifi == -1 ? "off" : cfg.movie_wifi == 48 ? "48" : "64", cfg.movie_send ? "on" : "off", cfg.movie_keep_borders ? "keep" : "cut");
+            cfg.movie_dir, cfg.movie_mode, cfg.movie_bright, cfg.movie_kbps == 0 ? "aac" : cfg.movie_kbps == 128 ? "128" : cfg.movie_kbps == 64 ? "64" : "96", cfg.movie_mp3 ? "on" : "off",
+            cfg.movie_wifi == -1 ? "off" : cfg.movie_wifi == 48 ? "48" : "64", cfg.movie_send ? "on" : "off", cfg.movie_keep_borders ? "keep" : "cut", cfg.movie_cookies);
     if (n > 0 && (size_t)n < sizeof buf) sys_write_file(ini_path(), buf, (size_t)n);
 }

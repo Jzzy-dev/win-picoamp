@@ -493,7 +493,7 @@ check "movies: ffmpeg, ffprobe, yt-dlp found" "$out" "^tools ffmpeg=1 ffprobe=1 
 check "movies: a file converted (name without accents)" "$out" "^movie phase=4 name='Movie test' .*pictures=150 length=6000"
 check "movies: a link converted (its title; no separate MP3 asked)" "$out" "^movie phase=4 name='Unicode Test Video t3st' .* mp3='' "
 check "movies: the sound inside the movie, the index at its end" "$(python3 tests/ptv_check.py "$T/movies/Movie test.PTV")" "^version 2 sound 1 pictures 150 audio [0-9]* keys 2 index ok$"
-check "movies: the movie folder for PicoTube (a folder's movies, their length, how made)" "$mv" "^list f [0-9]* 6000 Movie test.PTV|i 8 128 106 96 64 [0-9][0-9]*|f [0-9]* 6000 Unicode Test Video t3st.PTV|i 8 128 106 96 64 [0-9][0-9]*|$"
+check "movies: the movie folder for PicoTube (a folder's movies, their length, how made)" "$mv" "^list f [0-9]* 6000 Movie test.PTV|i 8 128 106 96 64 [0-9][0-9]*|t [0-9]\{8\}|f [0-9]* 6000 Unicode Test Video t3st.PTV|i 8 128 106 96 64 [0-9][0-9]*|t [0-9]\{8\}|$"
 check "movies: a movie's last bytes (Range: its index's place)" "$mv" "^file 206 7 Z$"
 check "movies: nothing above the movie folder" "$mv" "^up 403$"
 check "movies: a link's movie says where it came from ('U')" "$(python3 tests/ptv_check.py --src "$T/movies/Unicode Test Video t3st.PTV")" "src https://www.youtube.com/watch?v=t3st"
@@ -586,6 +586,9 @@ check "speed test: 300 KB" "$yt" "^speed 307200$"
   printf 'notroot '; [ -e "$T/movies/Unicode Test Video p06.PTV" ] && echo there || echo no
   printf 'list '; curl -s "http://localhost:18778/movies/list?path=History" | grep -c '^f '
   printf 'nodl '; curl -s "http://localhost:18778/movies/list?path=" | grep -c '^d download' 
+  printf 'page '; curl -s "http://localhost:18778/movies/list?path=History&from=0&n=2&sort=d" | grep -E '^(f|t|\+) ' | cut -c1 | tr -d '\n'; echo
+  printf 'page3 '; curl -s "http://localhost:18778/movies/list?path=History&from=4&n=2&sort=s" | grep -E '^(f|t|\+) ' | cut -c1 | tr -d '\n'; echo
+  printf 'day '; curl -s "http://localhost:18778/movies/list?path=History&sort=l" | grep -m1 '^t ' | grep -c "^t $(date +%Y%m%d)$"
   printf 'keepid '; curl -s "http://localhost:18778/movies/yt/keep?id=p06"
   printf 'keptid '; [ -e "$T/movies/Unicode Test Video p06.PTV" ] && [ ! -e "$T/movies/History/Unicode Test Video p06.PTV" ] && echo moved || echo no
   printf 'stillplays '; curl -s -o $T/kept_stream "http://localhost:18778/movies/yt/file?id=p06"; cmp -s $T/kept_stream "$T/movies/Unicode Test Video p06.PTV" && echo same || echo differs
@@ -597,6 +600,10 @@ check "speed test: 300 KB" "$yt" "^speed 307200$"
   curl -s -o $T/replay "http://localhost:18778/movies/yt/file?id=p04"; cmp -s $T/replay "$T/movies/History/Unicode Test Video p04.PTV" && echo same || echo differs
   printf 'replaykept '; curl -s "http://localhost:18778/movies/yt/get?id=p06&p=1" | tr '\n' '|'
   curl -s -o $T/replay2 "http://localhost:18778/movies/yt/file?id=p06"; cmp -s $T/replay2 "$T/movies/Unicode Test Video p06.PTV" && echo same || echo differs
+  printf 'anew '; curl -s "http://localhost:18778/movies/yt/get?id=p04&p=1&new=1" | tr '\n' '|'
+  for i in $(seq 1 100); do st=$(curl -s "http://localhost:18778/movies/yt/status"); [ "${st#done}" != "$st" ] && break; sleep 0.1; done
+  grep -c "made anew (E): deleted .*p04" "$T/movies/History/keep.log"
+  printf 'anewthere '; [ -e "$T/movies/History/Unicode Test Video p04.PTV" ] && echo there || echo gone
   sleep 2
   printf 'keepother '; curl -s "http://localhost:18778/movies/yt/keep?id=p02"
   curl -s -o /dev/null "http://localhost:18778/movies/yt/get?id=p07&p=1"
@@ -635,6 +642,11 @@ check "previews: the oldest went" "$pv" "^oldest gone$"
 check "previews: not in the movie folder" "$pv" "^notroot no$"
 check "previews: History for PicoTube's list" "$pv" "^list 5$"
 check "previews: the download folder is never listed" "$pv" "^nodl 0$"
+check "previews: E makes one anew (the old preview deleted)" "$pv" "^anew ok p|1$"
+check "previews: the new one in History" "$pv" "^anewthere there$"
+check "movie list: a page in an order, then + NEXT" "$pv" "^page ftft+$"
+check "movie list: the last page, no more" "$pv" "^page3 ft$"
+check "movie list: the day each came (t YYYYMMDD)" "$pv" "^day 1$"
 check "previews: G by its id" "$pv" "^keepid ok Unicode Test Video p06.PTV$"
 check "previews: kept = moved into the movie folder" "$pv" "^keptid moved$"
 check "previews: it still plays after it moved" "$pv" "^stillplays same$"
@@ -688,6 +700,39 @@ check "playlists: a server's address" "$pl" "^pl t~u~0~http://nas.local/movie.pt
 check "playlists: not for PicoTube: skipped (an .mp4 elsewhere, outside the folder)" "$pl" "^pl s 2$"
 check "playlists: no such one: 404" "$pl" "^nolist 404$"
 check "playlists: an empty one" "$pl" "^empty s 0|$"
+
+# YouTube's bot check ("Sign in to confirm you're not a bot"): the message, then the sign-in
+# (youtube_cookies = firefox: --cookies-from-browser firefox; a cookies.txt: --cookies)
+T2=$T/botcheck
+mkdir -p $T2/cfg $T2/movies
+printf 'msx_port = 18779\r\n' > $T2/cfg/picoamp.ini
+out=$(PICOAMP_CONFIG=$T2/cfg PICOAMP_MUSIC=$PWD/$T/Music PICOAMP_MOVIES=$PWD/$T2/movies FAKE_YTDLP_LOG=$PWD/$T2/ytlog timeout 60 $BIN "movietools; movie https://www.youtube.com/watch?v=botcheck; moviewait" 2>&1)
+check "youtube sign-in: none yet: the message says where" "$out" "YouTube asks for a sign-in: PicoAmp's movie window, YouTube sign-in"
+printf 'msx_port = 18779\r\nyoutube_cookies = firefox\r\n' > $T2/cfg/picoamp.ini
+out=$(PICOAMP_CONFIG=$T2/cfg PICOAMP_MUSIC=$PWD/$T/Music PICOAMP_MOVIES=$PWD/$T2/movies FAKE_YTDLP_LOG=$PWD/$T2/ytlog timeout 60 $BIN "movietools; movie https://www.youtube.com/watch?v=botcheck; moviewait" 2>&1)
+check "youtube sign-in: Firefox's cookies: it is fetched" "$out" "^movie phase=4 "
+check "youtube sign-in: yt-dlp is given Firefox's cookies" "$(cat $T2/ytlog)" "--cookies-from-browser firefox"
+printf 'msx_port = 18779\r\nyoutube_cookies = %s\r\n' "$PWD/$T2/cookies.txt" > $T2/cfg/picoamp.ini
+: > $T2/ytlog
+out=$(PICOAMP_CONFIG=$T2/cfg PICOAMP_MUSIC=$PWD/$T/Music PICOAMP_MOVIES=$PWD/$T2/movies FAKE_YTDLP_LOG=$PWD/$T2/ytlog timeout 60 $BIN "movietools; movie https://www.youtube.com/watch?v=botcheck; moviewait" 2>&1)
+check "youtube sign-in: a cookies.txt: --cookies" "$(cat $T2/ytlog)" "--cookies $PWD/$T2/cookies.txt"
+grep -q "youtube_cookies = $PWD/$T2/cookies.txt" $T2/cfg/picoamp.ini && echo "kept" > $T2/kept
+check "youtube sign-in: kept in picoamp.ini" "$(cat $T2/kept 2>/dev/null)" "^kept$"
+
+# YouTube's JavaScript challenge (yt-dlp 2025.11 on): without Deno the message says so; with
+# Deno (or Node 20+) yt-dlp is told which (--js-runtimes deno:PATH)
+mkdir -p $T2/nojs $T2/withjs
+cp tests/fake_tools/yt-dlp $T2/nojs/ && cp tests/fake_tools/yt-dlp $T2/withjs/
+ln -sf "$(command -v ffmpeg)" $T2/nojs/ffmpeg; ln -sf "$(command -v ffprobe)" $T2/nojs/ffprobe
+printf '#!/bin/sh\necho "deno 2.5.6 (stable, release, x86_64-unknown-linux-gnu)"\n' > $T2/withjs/deno
+chmod +x $T2/nojs/yt-dlp $T2/withjs/yt-dlp $T2/withjs/deno
+printf 'msx_port = 18779\r\n' > $T2/cfg/picoamp.ini
+: > $T2/ytlog
+out=$(PICOAMP_TOOLS=$PWD/$T2/nojs PICOAMP_TOOLS_ONLY=1 PICOAMP_CONFIG=$T2/cfg PICOAMP_MUSIC=$PWD/$T/Music PICOAMP_MOVIES=$PWD/$T2/movies FAKE_YTDLP_LOG=$PWD/$T2/ytlog timeout 60 $BIN "movietools; movie https://www.youtube.com/watch?v=jscheck; moviewait" 2>&1)
+check "youtube's JavaScript: none: the message says Get Deno" "$out" "YouTube needs Deno for yt-dlp now: PicoAmp's movie window, Get Deno"
+out=$(PICOAMP_TOOLS=$PWD/$T2/withjs PICOAMP_CONFIG=$T2/cfg PICOAMP_MUSIC=$PWD/$T/Music PICOAMP_MOVIES=$PWD/$T2/movies FAKE_YTDLP_LOG=$PWD/$T2/ytlog timeout 60 $BIN "movietools; movie https://www.youtube.com/watch?v=jscheck; moviewait" 2>&1)
+check "youtube's JavaScript: Deno: it is fetched" "$out" "^movie phase=4 "
+check "youtube's JavaScript: yt-dlp is told Deno's path" "$(cat $T2/ytlog)" "--js-runtimes deno:$PWD/$T2/withjs/deno"
 
 # PicoTube's USB cable: PicoAmp as the cartridge's ESP (a pty for the USB serial port)
 usb=$(python3 tests/usb_cart.py $BIN $T/cfg 18778 2>&1)

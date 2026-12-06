@@ -6,6 +6,19 @@ a = sys.argv[1:]
 if '--version' in a:
     print('2026.11.01 (fake)'); sys.exit(0)
 link = a[a.index('--') + 1]
+# YouTube's bot check: a "botcheck" link only with cookies (a browser's, or a cookies.txt)
+if 'botcheck' in link and '--cookies-from-browser' not in a and '--cookies' not in a:
+    print("ERROR: [youtube] botcheck: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.")
+    sys.exit(1)
+# YouTube's JavaScript challenge: a "jscheck" link only with a JavaScript program (--js-runtimes)
+if 'jscheck' in link and '--js-runtimes' not in a:
+    print('WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default.')
+    print('ERROR: [youtube] jscheck: Requested format is not available. Use --list-formats for a list of available formats')
+    sys.exit(1)
+if 'jscheck' in link:
+    open(os.environ.get('FAKE_YTDLP_LOG', os.devnull), 'a').write(' '.join(a[:a.index('--')]) + '\n')
+if 'botcheck' in link:
+    open(os.environ.get('FAKE_YTDLP_LOG', os.devnull), 'a').write(' '.join(a[:a.index('--')]) + '\n')
 if '--flat-playlist' in a:
     # a search (ytsearchN:WORDS) or a link: its videos, as --print asks
     tpl = a[a.index('--print') + 1]
