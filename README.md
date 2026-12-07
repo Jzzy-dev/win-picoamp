@@ -7,6 +7,8 @@ and the window can be any size.
 
 ENABLING USB NETWORK WITH 483KB/s on MSX. Revolutionary and never before seen on MSX >>> enabling the highest quality largest sized first time Youtube videos on MSX ever.
 
+3.32 supports AAC audio and larger video sizes for PicoTube!  
+
 3.31 supports full functionality of [PicoTube ](https://github.com/Jzzy-dev/msx-picotube)streaming youtube video on MSX with playlists, cover view, and more
 
 3.3 Includes support for [PicoTube ](https://github.com/Jzzy-dev/msx-picotube) under the Y button.
