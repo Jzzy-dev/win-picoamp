@@ -4,6 +4,8 @@
 #include <string.h>
 #include "vesp.h"
 #include "script.h"
+#include "gamelink.h"
+#include "console.h"
 #include "gfx.h"
 #include "ui.h"
 #include "audio.h"
@@ -113,6 +115,14 @@ bool script_step(void)
         else if (!strcmp(cmd, "follow")) audio_follow_system();
         else if (!strcmp(cmd, "msxlink")) ui_msx_link(strcmp(a, "off") != 0);
         else if (!strcmp(cmd, "outboxadd")) ptvconv_outbox_add(a);          // outboxadd PATH: into the card's list
+        else if (!strcmp(cmd, "consolestart"))                             // consolestart: the console, gamelink.ini's game at once
+        {
+            char why[200];
+            bool ok = console_start_now(why, sizeof why);
+            printf("consolestart %s %s\n", ok ? "ok" : "failed", why);
+        }
+        else if (!strcmp(cmd, "gameshot"))                                 // gameshot PATH: the game link's picture as a PNG
+            printf("gameshot %s frames %u\n", gamelink_shot(a) ? "ok" : "none", gamelink_frames());
         else if (!strcmp(cmd, "usb")) { if (strcmp(a, "off")) vesp_start(); else vesp_stop(); }     // usb on / off: PicoTube's cable
         else if (!strcmp(cmd, "usbcard"))                                  // usbcard V | L 0:/MOVIES | D path
         {

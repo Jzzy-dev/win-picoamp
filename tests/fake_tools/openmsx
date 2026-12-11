@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+# a stand-in for openMSX (-control stdio): its arguments and every control line go to FAKE_OPENMSX_LOG
+import os, sys
+log = open(os.environ.get('FAKE_OPENMSX_LOG', '/dev/null'), 'a', buffering=1)
+log.write('args ' + ' '.join(os.path.basename(a) if a.startswith('/') else a for a in sys.argv[1:]) + '\n')
+sys.stdout.write('<openmsx-output>\n'); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    log.write(line + '\n')
+    if line.startswith('<command>'):
+        c = line[9:line.find('</command>')]
+        if c == 'exit': break
+        sys.stdout.write('<reply result="ok"></reply>\n'); sys.stdout.flush()
