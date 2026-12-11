@@ -45,6 +45,7 @@ typedef int sock_t;
 #include "vesp.h"
 #include "sys.h"
 #include "net.h"
+#include "gamelink.h"
 
 #define FN_NETSTATE 3
 #define FN_UDPOPEN  8
@@ -466,6 +467,12 @@ static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
         }
         sys_unlock(mx);
         return reply(f, fn, 0, NULL, 0);
+    case 0xF0:          // the game link (PicoAmp for MSX's Game link page): the MSX's keys, the games
+    {
+        uint8_t g[800];
+        size_t k = gamelink_request(a, len, g, sizeof g);
+        return reply(f, fn, 0, g, k);
+    }
     case FN_NETSTATE: { uint8_t st = 2; return reply(f, fn, 0, &st, 1); }        // (open)
     case FN_DNS:
     {
@@ -686,10 +693,11 @@ static void serve(ser_t f, const char *name)
         size_t at = 0;
         while (have - at >= 3)
         {
-            size_t len = (size_t)q[at + 1] << 8 | q[at + 2];
-            if (have - at < 3 + len) break;
-            // (a hello again: the cartridge started anew; it is answered again)
-            if (q[at] == 'P' && !memcmp(q + at, "PICOTUBE USB 1", 14))
+            // (a hello again: the cartridge started anew; it is answered again. PicoAmp for MSX's
+            // hello too: else, after the MSX's reset, "PICOAMP USB 1" would be taken for a request
+            // of 'I'<<8|'C' bytes and the cable would stay stuck until it was pulled)
+            if (q[at] == 'P' && (!memcmp(q + at, "PICOTUBE USB 1", have - at < 14 ? have - at : 14)
+                                 || !memcmp(q + at, "PICOAMP USB 1", have - at < 13 ? have - at : 13)))
             {
                 close_all();
                 uint8_t *nl = memchr(q + at, '\n', have - at);
@@ -698,6 +706,8 @@ static void serve(ser_t f, const char *name)
                 if (!ser_write(f, (const uint8_t *)"VESP 1\n", 7)) goto gone;
                 continue;
             }
+            size_t len = (size_t)q[at + 1] << 8 | q[at + 2];
+            if (have - at < 3 + len) break;
             if (!request(f, q[at], q + at + 3, len)) goto gone;
             at += 3 + len;
         }

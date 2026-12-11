@@ -73,6 +73,12 @@ typedef struct
     // [sonos]
     char   sonos_ip[256];    // speakers to ask besides the ones that answer the search (addresses, a comma between them)
     bool   sonos_bars;       // bars that move while a Sonos room plays (its sound does not come here)
+    // [games] the game link (gamelink.c): the blueMSX core plays (retrohost.c), the MSX is its keyboard and joysticks
+    char   game_dir[1024];   // the games ("": MSX Games in the user's folder)
+    char   game_core[1024];  // the emulator core ("": bluemsx_libretro.dll in PicoAmp's Cores folder, or next to PicoAmp)
+    char   game_machine[64]; // blueMSX's machine type ("": Auto; MSX, MSX2, MSX2+, MSXturboR, or a machine's folder)
+    bool   game_full;        // the game's window full screen at the start
+    char   openmsx[1024];    // openmsx.exe for the console's openMSX choice ("": looked for)
     // [usdb] (PicoSing on the MSX: this PC logs in to usdb.animux.de for it when its WiFi cannot)
     char   usdb_user[128], usdb_pass[128];
 } config;

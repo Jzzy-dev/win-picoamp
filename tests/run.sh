@@ -753,6 +753,99 @@ check "usb: UDP (SSDP's way)" "$usb" "^udprcv 0 HTTP/1.1 200 OK True$"
 check "usb: an unknown request" "$usb" "^unknown 1$"
 check "usb: PicoAmp says it was connected" "$usb" "^usb connected=0 requests=[0-9]*"
 
+# the game link: the MSX on the cable as the keyboard and joystick of the blueMSX core in
+# PicoAmp (retrohost.c), with a test ROM whose backdrop shows what is pressed. Needs the
+# core built for Linux: GAME_CORE=.../bluemsx_libretro.so (its system folder next to it)
+if [ -n "$GAME_CORE" ] && [ -f "$GAME_CORE" ]; then
+G=build/test/game
+rm -rf $G; mkdir -p $G/cfg $G/games
+cp tests/keytest.rom "$G/games/Key test.rom"
+for g in "Nemesis 2.rom" "readme.txt"; do : > "$G/games/$g"; done
+printf "[games]\r\ngames = $PWD/$G/games\r\ngame_core = $GAME_CORE\r\n" > $G/cfg/picoamp.ini
+game=$(timeout 120 python3 tests/game_cart.py $BIN $G/cfg $PWD/$G/shot 2>&1)
+check "game: the hello" "$game" "^hello ok$"
+check "game: the list, sorted, games only" "$game" "^list 0 2 games Key test.rom|Nemesis 2.rom$"
+check "game: the MSX's hello again (a reset) is answered" "$game" "^rehello ok$"
+check "game: no such game" "$game" "^badgame 2 No such game$"
+check "game: the core starts the game" "$game" "^start 1 Key test.rom$"
+check "game: its pictures" "$game" "^gameshot ok"
+check "game: nothing pressed" "$game" "^colour 1 magenta$"
+check "game: the MSX's A key" "$game" "^colour 2 red$"
+check "game: the MSX's joystick up" "$game" "^colour 3 green$"
+check "game: the MSX's joystick button A" "$game" "^colour 4 blue$"
+check "game: stopped" "$game" "^stop 0 2 games$"
+else
+echo "skip game link (no GAME_CORE)"
+fi
+
+# the game link console (the link firmware): its hello opens the menu, the MSX's keys choose the game
+# and the machine (MSX2 with C-BIOS, a 512 KB mapper, MSX-MUSIC), start it, and open the menu again
+if [ -n "$GAME_CORE" ] && [ -f "$GAME_CORE" ]; then
+C=build/test/console
+rm -rf $C; mkdir -p $C/cfg $C/games $C/core
+cp "$GAME_CORE" $C/core/; cp -r "$(dirname "$GAME_CORE")/system" $C/core/
+rm -rf "$C/core/system/bluemsx/Machines/PicoAmp Link"
+cp tests/keytest.rom "$C/games/Key test.rom"; : > "$C/games/Nemesis 2.rom"
+printf "[games]\r\ngames = $PWD/$C/games\r\ngame_core = $PWD/$C/core/$(basename "$GAME_CORE")\r\n" > $C/cfg/picoamp.ini
+con=$(timeout 150 python3 tests/console_cart.py $BIN $C/cfg $PWD/$C/shot $PWD/$C/core/system/bluemsx/Machines 2>&1)
+check "console: its hello opens the menu" "$con" "^console 6 The menu on the PC$"
+check "console: the menu, shown" "$con" "^shot 1 320x240 menu$"
+check "console: the machine made (MSX2 C-BIOS, 512 KB in its place, MSX-MUSIC in slot B made expanded)" "$con" "^machine version=V9938 .*3 2 0 64 22 .*2 0 2 2 78 \"Machines/MSX2+ - C-BIOS/cbios_music.rom\""
+check "console: the game runs (nothing pressed)" "$con" "^shot 3 272x240 magenta$"
+check "console: the MSX's A key" "$con" "^shot 4 272x240 red$"
+check "console: the MSX's joystick" "$con" "^shot 5 272x240 green$"
+check "console: SELECT + STOP held: the menu again, the game paused" "$con" "^menu again Menu (Key test.rom paused)$"
+check "console: the menu shown again" "$con" "^shot 6 320x240 menu$"
+check "console: its settings kept" "$(cat $C/cfg/gamelink.ini 2>/dev/null)" "^fmpac = 1"
+else
+echo "skip game link console (no GAME_CORE)"
+fi
+
+# the console's openMSX choice (V9990, network): its arguments and keys (a stand-in for openMSX)
+# the console's newer parts: folders, cartridge 2, the link lost and back, the MSX reset, None (BASIC)
+C2=build/test/console2
+rm -rf $C2; mkdir -p $C2/cfg $C2/games/More $C2/core
+cp "$GAME_CORE" $C2/core/; cp -r "$(dirname "$GAME_CORE")/system" $C2/core/
+rm -rf "$C2/core/system/bluemsx/Machines/PicoAmp Link"
+cp tests/keytest.rom "$C2/games/Key test.rom"; cp tests/keytest.rom "$C2/games/More/Key test 2.rom"
+printf "[games]\r\ngames = $PWD/$C2/games\r\ngame_core = $PWD/$C2/core/$(basename "$GAME_CORE")\r\n" > $C2/cfg/picoamp.ini
+c2=$(timeout 150 python3 tests/console2_cart.py $BIN $PWD/$C2/cfg $PWD/$C2/core/system/bluemsx/Machines 2>&1)
+check "console: the game from a subfolder (a whole path)" "$c2" "^game games/More/Key test 2.rom$"
+check "console: cartridge 2" "$c2" "^cart2 Key test.rom$"
+check "console: it plays (cartridge 2 in slot B, the SCC then left out)" "$c2" "^playing Key test 2.rom$"
+check "console: the MSX not heard: the game waits" "$c2" "^lost Link lost (Key test 2.rom waits)$"
+check "console: the MSX back: the game on" "$c2" "^back Key test 2.rom$"
+check "console: the MSX reset: the game stops, the menu" "$c2" "^reset The MSX was reset: the menu$"
+check "console: None (BASIC)" "$c2" "^none ''$"
+
+# the mouse: LINK.ROM's mouse in port A to the blueMSX core's port 1 (mousetest.rom shows what it reads)
+M=build/test/mouse
+rm -rf $M; mkdir -p $M/cfg $M/games $M/core
+cp "$GAME_CORE" $M/core/; cp -r "$(dirname "$GAME_CORE")/system" $M/core/
+rm -rf "$M/core/system/bluemsx/Machines/PicoAmp Link"
+cp tests/mousetest.rom "$M/games/Mouse test.rom"
+printf "[games]\r\ngames = $PWD/$M/games\r\ngame_core = $PWD/$M/core/$(basename "$GAME_CORE")\r\n" > $M/cfg/picoamp.ini
+printf "game = $PWD/$M/games/Mouse test.rom\r\n" > $M/cfg/gamelink.ini
+ms=$(timeout 150 python3 tests/mouse_cart.py $BIN $PWD/$M/cfg $PWD/$M/s 2>&1)
+check "mouse: the game runs" "$ms" "^playing Mouse test.rom$"
+check "mouse: at rest (magenta)" "$ms" "^shot 1 272x240 magenta$"
+check "mouse: moved right (red)" "$ms" "^shot 2 272x240 red$"
+check "mouse: moved down (green)" "$ms" "^shot 3 272x240 green$"
+check "mouse: its left button (blue)" "$ms" "^shot 4 272x240 blue$"
+check "mouse: none chosen (saved)" "$ms" "^mouse '3'$"
+check "mouse: none: a joystick port again (255: red)" "$ms" "^shot 5 272x240 red$"
+
+O=build/test/omsx
+rm -rf $O; mkdir -p $O/cfg $O/games
+cp tests/keytest.rom "$O/games/Key test.rom"
+printf "[games]\r\ngames = $PWD/$O/games\r\nopenmsx = $PWD/tests/fake_tools/openmsx\r\n" > $O/cfg/picoamp.ini
+printf "emulator = 1\r\nmachine = Philips_NMS_8245\r\nv9990 = 1\r\nnetwork = 1\r\nscc = 2\r\nmapper = 6\r\nmoonsound = 1\r\ngame = Key test.rom\r\nhd = nextor.dsk\r\n" > $O/cfg/gamelink.ini
+: > $O/omsx.log
+om=$(timeout 60 python3 tests/omsx_cart.py $BIN $O/cfg $PWD/$O/omsx.log 2>&1)
+check "console openMSX: started with the machine and extensions" "$om" "args -control stdio -machine Philips_NMS_8245 -ext ram4mb -ext scc+ -ext moonsound -ext gfx9000 -ext ide -hda nextor.dsk Key test.rom;<openmsx-control>;<command>set renderer SDLGL-PP</command>;<command>if {\[set renderer\] eq {none}} {set renderer SDL}</command>;<command>set renderer</command>;<command>set power on</command>;"
+check "console openMSX: the menu's Enter not passed on; A and the joystick (cursor right) are" "$om" "<command>set power on</command>;<command>keymatrixdown 2 0x40</command>;<command>keymatrixdown 8 0x80</command>;<command>keymatrixup 2 0x40</command>;<command>keymatrixup 8 0x80</command>;"
+check "console openMSX: its state" "$om" "^state Key test.rom$"
+
 # the WiFi's limit: a busy movie (noise) at most 64 KB a second, the same without it more
 ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=25,noise=alls=80:allf=t+u" -f lavfi -i "sine=f=440:d=8" \
     -t 8 -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/Busy.mp4"

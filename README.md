@@ -186,6 +186,61 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
     Sonos and Network go over the PC's network. Its https (the ESP-01 would encrypt it): the PC
     makes the request with its own HTTPS client (WinHTTP) and hands back the reply.
   * Only fetch videos you may download (yours, or ones their makers allow).
+* **The game link** (gamelink.c, retrohost.c; PicoAmp for MSX v1.16, its **K** page, on the USB cable):
+  a game runs here, in PicoAmp itself, in the [blueMSX](https://github.com/libretro/blueMSX-libretro)
+  emulator core, in a window of its own (Alt+Enter, F11 or a double click: full screen, e.g. on the TV
+  over HDMI), its sound on this PC; the MSX is its keyboard and joysticks.
+  * The MSX lists the games in the games folder (`.rom .mx1 .mx2 .ri .dsk .cas .col .sg .sc .sf .m3u
+    .zip`; `games` in `[games]` of picoamp.ini, empty: `MSX Games` in your own folder, next to Music).
+    Enter there starts the game.
+  * The MSX's key matrix goes straight into the emulated keyboard (every key but CODE, which blueMSX's
+    core has no key for), its joysticks in ports A and B into the emulated joysticks (directions,
+    buttons A and B). The window need not have the focus.
+  * The core: `bluemsx_libretro.dll` in `%APPDATA%\PicoAmp\Cores` (or `game_core` in picoamp.ini, or
+    next to PicoAmp.exe), its system files in `system\bluemsx` next to it (Machines, Databases). With
+    only the free C-BIOS machines there, PicoAmp starts the games on `MSX2+ - C-BIOS` (ROM games; disks
+    and tapes need a machine with the real system ROMs: `game_machine`, e.g. `MSX2+`, and RetroArch's
+    blueMSX system files). `game_fullscreen = on`: full screen at the start.
+  * The window closed, the MSX's S, or PicoAmp closed: the game stops.
+  * The request (the cartridge's own, F0h, between its ESP requests): `src/gamelink.h`.
+  * Its test (`tests/run.sh` with `GAME_CORE=.../bluemsx_libretro.so`): `tests/keytest.rom` shows in its
+    backdrop which key or joystick the MSX pressed.
+* **The game link console** (console.c; the PicoVerse's `picolink.uf2`, Asgard-style): the MSX boots
+  into the link and is only a keyboard and two joysticks; this PC shows a menu in the game window (full
+  screen on the TV), steered from the MSX (cursor keys or joystick, Enter / space / button A, ESC / BS /
+  button B; **hold SELECT + STOP** for the menu again): the game, the emulator (blueMSX here, or openMSX
+  for V9990 / GFX9000 and the network: `openmsx` in picoamp.ini), the machine (blueMSX: the machines in
+  `system\bluemsx\Machines` whose ROMs are all there), the video chip, the RAM mapper and slot 3-3, SCC /
+  SCC+, FM-PAC (else C-BIOS's MSX-MUSIC), MSX-AUDIO, Moonsound (its ROM in Shared Roms), a hard disk on
+  Sunrise IDE (a `SUNRISEIDE` / Nextor ROM in Shared Roms), floppy A, sprites, scanlines, the monitor
+  ratio, 50 / 60 Hz, full screen, BASIC's width and the key click (a real MSX2 BIOS), and the MSX's own
+  keyboard layout (from its BIOS) to choose a machine with the same one. Its settings: `gamelink.ini`.
+  * blueMSX's machine is written anew as `Machines\PicoAmp Link` from the chosen one with what the menu
+    adds; the hard disk and floppy go in with options of the core that PicoAmp's build of it has
+    (`bluemsx_picoamp_hd`, `_diska`, `_diskb`; libretro.c, 15 lines).
+  * The PC's own keyboard works in the window too, next to the MSX's (as the MSX's keys: F7 SELECT,
+    F8 / Pause STOP, left Alt GRAPH, right Alt CODE); **F12** the menu; **F9** in PicoAmp's own window
+    opens the game link's window again.
+  * The files: the menu goes through the folders and every drive of the PC (the game, cartridge 2, the
+    hard disk, floppy A); `None (BASIC)` for no game. Cartridge 2: blueMSX's slot B (the SCC is then
+    left out, it is the same slot), openMSX's `-cartb`.
+  * The link both ways: the MSX reset (LINK.ROM's first hellos say so) stops the game, the menu; the
+    MSX not heard for 3 s (its cable) lets the game wait until it is back (F12: on with the PC alone).
+  * Mouse: an MSX mouse (LINK.ROM finds one in either port: at rest it reads 0, 0, which no joystick
+    can) goes to blueMSX as a mouse in that port, with the PC's mouse in the window too (`mouse` =
+    the MSX's, port 1, port 2, none). The core needs its PicoAmp patch (`bluemsx_picoamp_mouse`, its
+    libretro mouse). openMSX gets its own mouse plugged in, for the PC's mouse in its window.
+  * MSX keys: Windows: the MSX's keyboard and mouse as the PC's, for every program (SendInput; the
+    game gets the PC's own keys then). SELECT + STOP still opens the menu, to switch it off.
+  * Screen: `screen = N` (Windows' display number): the window, and openMSX's, full screen on that
+    screen; not on, Windows is asked once to extend the desktop to it.
+  * Tests: `tests/console_cart.py` (the menu, the machine made, the game's keys, the menu again),
+    `tests/console2_cart.py` (folders, cartridge 2, the link lost and back, the reset, None),
+    `tests/mouse_cart.py` (the MSX's mouse in blueMSX, with `tests/mousetest.rom`) and
+    `tests/omsx_cart.py` (openMSX's arguments and keys, with a stand-in).
+* **The cable after an MSX reset**: PicoAmp for MSX's hello in the middle of a session (the MSX was
+  reset, the cable stayed) is answered again; before, it was taken for a request and the cable stayed
+  stuck until it was pulled out.
 
 Details below, under What it does.
 
@@ -423,7 +478,7 @@ Everything is in `%APPDATA%\PicoAmp` and is plain text, so you can edit it while
 
 | File | What |
 |------|------|
-| `picoamp.ini` | The settings: volume, equalizer, balance, the window, scaling, the clock, the place, the alarm, the news order, the folder of the Music entry, the cover's colours (`rows`), how many logos and covers are kept (`keeplogos`, `keepcovers`), the pictures (`saver`, `interval`, `pictures_shuffle`, `pictures`: the screensaver's folder) |
+| `picoamp.ini` | The settings (`[games]`: the game link's folder, its core, machine and full screen): volume, equalizer, balance, the window, scaling, the clock, the place, the alarm, the news order, the folder of the Music entry, the cover's colours (`rows`), how many logos and covers are kept (`keeplogos`, `keepcovers`), the pictures (`saver`, `interval`, `pictures_shuffle`, `pictures`: the screensaver's folder) |
 | `Radio\*.m3u, *.pls` | The station lists. `Stations.m3u` is written at the first start; `Favourites.m3u` is kept by F, D and Ctrl+Up/Down |
 | `MyFeeds.opml` | My feeds (the news) |
 
@@ -464,6 +519,7 @@ The result is a single `build/PicoAmp.exe` (about 1.4 MB) that needs nothing els
 | `src/logo.c` | A station's logo: Radio Browser's `favicon`, fetched in a thread and kept in `Logos` |
 | `src/sonos.c` | Sonos: the search (SSDP), the rooms, a room's song and keys (UPnP/SOAP); `tests/sonos_fake.py` pretends three speakers |
 | `src/main_win32.c` | The window, scaling, keys, mouse, media keys, drag and drop |
+| `src/gamelink.c`, `console.c`, `retrohost.c`, `font8.h` | The game link: the MSX's requests (K page, LINK.ROM's console), the console's window and menu, the machine made, openMSX through its control pipe, the libretro core run a frame at a time |
 | `src/main_host.c`, `script.c`, `tests/` | The test build, the script runner, the stand-in servers, the checks |
 | `tools/` | Generators of the font and digits header and of the icon |
 
@@ -472,6 +528,9 @@ The result is a single `build/PicoAmp.exe` (about 1.4 MB) that needs nothing els
 By **JZZY & Claude**, 2026, after PICOAMP for the MSX PicoVerse 2350 by **Cristiano Goncalves (The Retro
 Hacker)**.
 * The font is C-BIOS's (BSD licence, `third_party/cbios/LICENSE`).
+* The game link runs a [libretro](https://www.libretro.com) core (`third_party/libretro/libretro.h`, MIT),
+  [blueMSX-libretro](https://github.com/libretro/blueMSX-libretro) (GPL, not included: its PicoAmp patch
+  is in [msx-pico-link](https://github.com/Jzzy-dev/msx-pico-link)), or [openMSX](https://openmsx.org).
 * The sound goes through [miniaudio](https://miniaud.io) by David Reid (public domain or MIT-0,
   `third_party/miniaudio/LICENSE`).
 * Stations come from [Radio Browser](https://www.radio-browser.info), the weather and places from

@@ -136,6 +136,11 @@ void config_load(void)
         else if (!u_stricmp(k, "usdb_user")) u_copy(cfg.usdb_user, sizeof cfg.usdb_user, v);
         else if (!u_stricmp(k, "karaoke")) u_copy(cfg.sing_dir, sizeof cfg.sing_dir, v);
         else if (!u_stricmp(k, "usdb_pass")) u_copy(cfg.usdb_pass, sizeof cfg.usdb_pass, v);
+        else if (!u_stricmp(k, "games")) u_copy(cfg.game_dir, sizeof cfg.game_dir, v);
+        else if (!u_stricmp(k, "game_core")) u_copy(cfg.game_core, sizeof cfg.game_core, v);
+        else if (!u_stricmp(k, "game_machine")) u_copy(cfg.game_machine, sizeof cfg.game_machine, v);
+        else if (!u_stricmp(k, "game_fullscreen")) cfg.game_full = yes(v);
+        else if (!u_stricmp(k, "openmsx")) u_copy(cfg.openmsx, sizeof cfg.openmsx, v);
         else if (!u_stricmp(k, "movies")) u_copy(cfg.movie_dir, sizeof cfg.movie_dir, v);
         else if (!u_stricmp(k, "movie_mode")) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, v);
         else if (!u_stricmp(k, "movie_bright")) cfg.movie_bright = atoi(v);
@@ -261,5 +266,17 @@ void config_save(void)
             cfg.sonos_ip, cfg.sonos_bars ? "on" : "off", cfg.usdb_user, cfg.usdb_pass, cfg.sing_dir,
             cfg.movie_dir, cfg.movie_mode, cfg.movie_bright, cfg.movie_kbps == 0 ? "aac" : cfg.movie_kbps == 128 ? "128" : cfg.movie_kbps == 64 ? "64" : "96", cfg.movie_mp3 ? "on" : "off",
             cfg.movie_wifi == -1 ? "off" : cfg.movie_wifi == 48 ? "48" : "64", cfg.movie_send ? "on" : "off", cfg.movie_keep_borders ? "keep" : "cut", cfg.movie_cookies);
+    if (n > 0 && (size_t)n < sizeof buf)
+        n += snprintf(buf + n, sizeof buf - (size_t)n,
+            "\r\n[games]\r\n"
+            "; the game link (PicoAmp for MSX's Game link page, on the USB cable): a game runs here in the blueMSX\r\n"
+            ";  emulator core, the MSX is its keyboard and joysticks; games: the folder of ROMs, disks and tapes (empty:\r\n"
+            ";  MSX Games in your folder); game_core: bluemsx_libretro.dll (empty: in the Cores folder here, or next to\r\n"
+            ";  PicoAmp.exe; its system files in a folder system next to it); game_machine: Auto, MSX, MSX2, MSX2+,\r\n"
+            ";  MSXturboR or a folder of system\\bluemsx\\Machines (empty: Auto); game_fullscreen: on/off at the start;\r\n"
+            ";  openmsx: openmsx.exe for the console's openMSX choice (V9990, network; empty: looked for). The console's\r\n"
+            ";  own menu settings are in gamelink.ini\r\n"
+            "games = %s\r\ngame_core = %s\r\ngame_machine = %s\r\ngame_fullscreen = %s\r\nopenmsx = %s\r\n",
+            cfg.game_dir, cfg.game_core, cfg.game_machine, cfg.game_full ? "on" : "off", cfg.openmsx);
     if (n > 0 && (size_t)n < sizeof buf) sys_write_file(ini_path(), buf, (size_t)n);
 }

@@ -8,7 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 
-struct proc { HANDLE h, out; char buf[4096]; size_t have, at; bool end; };
+struct proc { HANDLE h, out, in; char buf[4096]; size_t have, at; bool end; };
 
 static wchar_t *w_of(const char *s)
 {
@@ -70,6 +70,49 @@ proc *proc_start(const char *const *argv, bool merge)
     return p;
 }
 
+proc *proc_start_in(const char *const *argv, bool show)
+{
+    char *cl = NULL;
+    size_t len = 0, cap = 0;
+    for (int i = 0; argv[i]; i++) quote(&cl, &len, &cap, argv[i]);
+    if (!cl) return NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE ord, owr, ird, iwr;
+    if (!CreatePipe(&ord, &owr, &sa, 1 << 16)) { free(cl); return NULL; }
+    if (!CreatePipe(&ird, &iwr, &sa, 1 << 12)) { CloseHandle(ord); CloseHandle(owr); free(cl); return NULL; }
+    SetHandleInformation(ord, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(iwr, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = ird;
+    si.hStdOutput = owr;
+    si.hStdError = owr;
+    PROCESS_INFORMATION pi;
+    wchar_t *wcl = w_of(cl), *app = NULL;
+    if (strchr(argv[0], '\\') || strchr(argv[0], '/')) app = w_of(argv[0]);
+    BOOL ok = CreateProcessW(app, wcl, NULL, NULL, TRUE, show ? 0 : CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(wcl); free(app); free(cl);
+    CloseHandle(owr);
+    CloseHandle(ird);
+    if (!ok) { CloseHandle(ord); CloseHandle(iwr); return NULL; }
+    CloseHandle(pi.hThread);
+    proc *p = calloc(1, sizeof *p);
+    p->h = pi.hProcess;
+    p->out = ord;
+    p->in = iwr;
+    return p;
+}
+
+bool proc_write(proc *p, const void *buf, size_t n)
+{
+    if (!p || !p->in) return false;
+    DWORD put = 0;
+    return WriteFile(p->in, buf, (DWORD)n, &put, NULL) && put == n;
+}
+
+bool proc_running(proc *p) { return p && WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT; }
+unsigned long proc_id(proc *p) { return p ? (unsigned long)GetProcessId(p->h) : 0; }
+
 static long raw_read(proc *p, void *b, size_t n)
 {
     DWORD got = 0;
@@ -81,6 +124,7 @@ static long raw_read(proc *p, void *b, size_t n)
 int proc_wait(proc *p)
 {
     if (!p) return -1;
+    if (p->in) CloseHandle(p->in);
     CloseHandle(p->out);
     WaitForSingleObject(p->h, INFINITE);
     DWORD code = (DWORD)-1;
@@ -151,7 +195,7 @@ bool proc_rename(const char *from, const char *to)
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-struct proc { pid_t pid; int out; char buf[4096]; size_t have, at; bool end; };
+struct proc { pid_t pid; int out, in; bool done; char buf[4096]; size_t have, at; bool end; };
 
 proc *proc_start(const char *const *argv, bool merge)
 {
@@ -176,6 +220,57 @@ proc *proc_start(const char *const *argv, bool merge)
     return p;
 }
 
+proc *proc_start_in(const char *const *argv, bool show)
+{
+    (void)show;
+    int fo[2], fi[2];
+    if (pipe(fo)) return NULL;
+    if (pipe(fi)) { close(fo[0]); close(fo[1]); return NULL; }
+    pid_t pid = fork();
+    if (pid < 0) { close(fo[0]); close(fo[1]); close(fi[0]); close(fi[1]); return NULL; }
+    if (!pid)
+    {
+        dup2(fi[0], 0);
+        dup2(fo[1], 1);
+        dup2(fo[1], 2);
+        close(fo[0]); close(fi[1]);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(fo[1]);
+    close(fi[0]);
+    signal(SIGPIPE, SIG_IGN);
+    proc *p = calloc(1, sizeof *p);
+    p->pid = pid;
+    p->out = fo[0];
+    p->in = fi[1];
+    return p;
+}
+
+bool proc_write(proc *p, const void *buf, size_t n)
+{
+    if (!p || p->in <= 0) return false;
+    const char *b = buf;
+    while (n)
+    {
+        ssize_t k = write(p->in, b, n);
+        if (k < 0) { if (errno == EINTR) continue; return false; }
+        b += k; n -= (size_t)k;
+    }
+    return true;
+}
+
+unsigned long proc_id(proc *p) { return p ? (unsigned long)p->pid : 0; }
+bool proc_running(proc *p)
+{
+    if (!p || p->done) return false;
+    // (kill 0: the process is there, not reaped yet; proc_wait reaps it)
+    int st;
+    pid_t r = waitpid(p->pid, &st, WNOHANG);
+    if (r == p->pid) { p->done = true; return false; }
+    return r == 0;
+}
+
 static long raw_read(proc *p, void *b, size_t n)
 {
     for (;;)
@@ -189,6 +284,7 @@ static long raw_read(proc *p, void *b, size_t n)
 int proc_wait(proc *p)
 {
     if (!p) return -1;
+    if (p->in > 0) close(p->in);
     close(p->out);
     int st = 0;
     while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR) { }

@@ -8,6 +8,7 @@
 #include "gfx.h"
 #include "ui.h"
 #include "msxlink.h"
+#include "gamelink.h"
 #include "audio.h"
 #include "config.h"
 #include "net.h"
@@ -40,6 +41,7 @@ int main(int argc, char **argv)
     ui_save_state();
     config_save();
     msxlink_stop();
+    gamelink_stop();                // (the game link's game closes too)
     audio_shutdown();
     return 0;
 }

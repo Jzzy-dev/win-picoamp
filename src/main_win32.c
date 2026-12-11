@@ -21,8 +21,10 @@
 #include "gfx.h"
 #include "ui.h"
 #include "msxlink.h"
+#include "gamelink.h"
 #include "audio.h"
 #include "config.h"
+#include "console.h"
 #include "net.h"
 #include "png.h"
 #include "script.h"
@@ -451,6 +453,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             ui_message(cfg.scanlines ? "Scan lines on" : "Scan lines off", false);
             return 0;
         case VK_F5: ui_key(K_F5); return 0;
+        case VK_F9: console_open(); return 0;     // (the game link's window and menu)
         case VK_F4:
             cfg.on_top = !cfg.on_top;
             SetWindowPos(h, cfg.on_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -728,6 +731,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         config_save();
     }
     msxlink_stop();
+    gamelink_stop();                // (the game link's game closes too)
     audio_shutdown();
     LocalFree(argv);
     return rc;
