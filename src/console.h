@@ -17,7 +17,9 @@ enum { CON_IDLE = 0, CON_MENU = 1, CON_PLAYING = 2, CON_ERROR = 3 };
 // the link firmware's hello (once a second): this MSX's ID bytes 002Bh, 002Ch, 002Dh; the console
 // window opens with its menu (not again for a while after its window was closed on the PC)
 void console_hello(const uint8_t id[3], bool fresh);   // (fresh: the MSX was just started)
-void console_open(void);                              // the window and its menu (F9 in PicoAmp's window)
+void console_open(void);
+size_t console_kmenu(uint8_t act, uint8_t id, uint8_t arg, uint8_t *out, size_t cap);    // PicoAmp for MSX's K page
+size_t console_kfiles(uint8_t act, uint8_t id, unsigned index, uint8_t *out, size_t cap);                              // the window and its menu (F9 in PicoAmp's window)
 // the MSX's keys (11 matrix rows, joystick ports A and B; 0 bits pressed)
 void console_input(const uint8_t rows[11], uint8_t port_a, uint8_t port_b, const uint8_t *mouse);   // (mouse: the mice, X, Y; or NULL)
 // PicoAmp for MSX's K page: this game now, no menu; false (and why) if it would not start

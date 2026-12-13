@@ -421,6 +421,18 @@ static int msx_mdx, msx_mdy;
 // the PC's mouse in the window (raw, relative), its buttons (bit 0 left, 1 right)
 static int pc_mdx, pc_mdy, pc_mbtn;
 static bool link_lost, win_keys_on;
+// PicoAmp for MSX's K page: the menu is the MSX's own (its labels, its cursor); it asks for the values,
+// changes one, starts, pauses, goes back (PVA_GQ_KMENU) and goes through the files (PVA_GQ_KFILES).
+// What only the console's thread may do waits here for it
+static volatile bool msx_kpage, kreq_leave;
+static volatile int kreq_open = -1;     // (1 the menu, 0 the game: the last asked for)
+static volatile int kreq_do = -1;
+static volatile int kreq_sel = -1;      // (the MSX's cursor: its item, for the window's bar)
+static volatile uint8_t k_pcver;        // (one more for each key the window's menu took: the MSX follows)
+static list_t KL;                       // (the MSX's file list: its own, the window's page is the PC's)
+static char k_dir[1024];
+static bool k_drives;
+static int k_page;
 static volatile bool msx_reset;
 static bool menu_open;
 static int playing;                         // 0 no, 1 blueMSX, 2 openMSX
@@ -947,7 +959,7 @@ static void omsx_cmd(const char *c)
 {
     char b[300];
     int n = snprintf(b, sizeof b, "<command>%s</command>\n", c);
-    if (strncmp(c, "keymatrix", 9)) omsx_log("sent: ", c);
+    omsx_log("sent: ", c);      // (the keys too: for when one comes out wrong)
     ctl_write_raw(omsx, b, (size_t)n);
 }
 
@@ -1201,6 +1213,17 @@ static void relist(int p)
     }
 }
 
+// the MSX's file list, as relist (its own folder and list)
+static void k_relist(void)
+{
+    list_free(&KL);
+    if (k_page == P_MACHINES) list_machines(&KL); else list_files(&KL, page_kind(k_page), k_dir, k_drives);
+}
+static int k_page_of(int id)
+{
+    return id == I_GAME ? P_GAMES : id == I_CART2 ? P_CART2 : id == I_HD ? P_HD : id == I_DISKA ? P_DISK : id == I_MACHINE ? P_MACHINES : -1;
+}
+
 static void open_page(int p)
 {
     page = p;
@@ -1214,6 +1237,171 @@ static void open_page(int p)
         if (!page_dir[p][0] || !sys_is_dir(page_dir[p])) u_copy(page_dir[p], sizeof page_dir[p], console_games_dir());
     }
     relist(p);
+}
+
+// PVA_GQ_KMENU's answer: u8 the act asked (so the MSX knows its answer), u8 flags (bit 0: a game runs,
+// bit 1: the menu is open), u8 the item of the window's bar, u8 its count of the window's keys, u8 count,
+// then each item the menu shows now
+// (u8 its number, I_xxx; its value, 0-terminated, a file's name only). The MSX has the labels.
+static size_t k_items(uint8_t *out, size_t cap)
+{
+    size_t k = 0;
+    out[k++] = (uint8_t)((playing ? 1 : 0) | (menu_open || !playing ? 2 : 0));
+    {
+        // the window's bar: its item
+        int vis[I_N], nv = 0;
+        for (int i = 0; i < I_N; i++)
+        {
+            if (i == I_RESET && !playing) continue;
+            if (items[i].emu >= 0 && items[i].emu != G.emu) continue;
+            vis[nv++] = i;
+        }
+        int s = sel[P_MAIN];
+        out[k++] = (uint8_t)(s >= 0 && s < nv ? vis[s] : 0);
+        out[k++] = k_pcver;
+    }
+    size_t nat = k++;
+    uint8_t n = 0;
+    for (int i = 0; i < I_N; i++)
+    {
+        if (i == I_RESET && !playing) continue;
+        if (items[i].emu >= 0 && items[i].emu != G.emu) continue;
+        char t[1100];
+        value_text(i, t, sizeof t);
+        if (i == I_GAME || i == I_CART2 || i == I_HD || i == I_DISKA)
+        {
+            const char *b = base_name(t);
+            memmove(t, b, strlen(b) + 1);
+        }
+        t[24] = 0;
+        size_t l = strlen(t);
+        if (k + l + 2 > cap) break;
+        out[k++] = (uint8_t)i;
+        memcpy(out + k, t, l + 1);
+        k += l + 1;
+        n++;
+    }
+    out[nat] = n;
+    return k;
+}
+
+// PVA_GQ_KMENU: act 0 the menu (the game waits), 1 change item id (arg 1 the next value, 255 the one
+// before), 2 Enter on item id (Start / Back to the game / Reset), 3 back to PicoAmp (the game goes on),
+// 4 the MSX's cursor is on item id (the window's bar follows), 5 only the values (now and then: what the
+// window changed, the MSX shows too)
+size_t console_kmenu(uint8_t act, uint8_t id, uint8_t arg, uint8_t *out, size_t cap)
+{
+    lock();
+    msx_kpage = act != 3;
+    if (act == 0) { kreq_open = 1; kreq_sel = 0; }
+    if (act == 2 && id == I_START && playing) kreq_open = 0;
+    if (act == 1 && id < I_N && items[id].val)
+    {
+        int n = 0;
+        while (items[id].names[n]) n++;
+        int v = *items[id].val + (arg == 1 ? 1 : -1);
+        if (v < 0) v = n - 1;
+        if (v >= n) v = 0;
+        *items[id].val = v;
+        if (id == I_EMU) G.machine[0] = 0;
+        settings_save();
+    }
+    if (act == 2) kreq_do = id;
+    if (act == 3) kreq_leave = true;
+    if (act == 4) kreq_sel = id;
+    out[0] = act;
+    size_t k = 1 + k_items(out + 1, cap - 1);
+    unlock();
+    return k;
+}
+
+// PVA_GQ_KFILES: act 0 open item id's list (at the one chosen), 1 its entries from index, 2 choose entry
+// index (a folder: its list; a file, none, a machine: chosen). Answer: u8 1 chosen (then nothing more),
+// else 0, u16 entries, u16 the one chosen, u16 the first sent, u8 count, the folder (0-terminated, its
+// end), the entries as shown (0-terminated each: [a folder]), at most 16
+size_t console_kfiles(uint8_t act, uint8_t id, unsigned index, uint8_t *out, size_t cap)
+{
+    lock();
+    size_t k = 0;
+    int selected = 0;
+    if (act == 0)
+    {
+        k_page = k_page_of(id);
+        if (k_page < 0) { unlock(); out[0] = 1; return 1; }
+        k_drives = false;
+        if (k_page != P_MACHINES)
+        {
+            const char *now = page_value(k_page);
+            char f[1100];
+            k_dir[0] = 0;
+            if (now[0]) { file_path(f, sizeof f, now); parent(f); if (sys_is_dir(f)) u_copy(k_dir, sizeof k_dir, f); }
+            if (!k_dir[0] || !sys_is_dir(k_dir)) u_copy(k_dir, sizeof k_dir, console_games_dir());
+        }
+        k_relist();
+        const char *now = page_value(k_page);
+        char cur[1100] = "";
+        if (now && now[0] && k_page != P_MACHINES) { file_path(cur, sizeof cur, now); now = base_name(cur); }
+        for (int i = 0; i < KL.n; i++)
+        {
+            const char *v = k_page == P_MACHINES ? KL.v[i] : KL.v[i] + 1;
+            if (now && now[0] && !strcmp(v, now) && (k_page == P_MACHINES || KL.v[i][0] == E_FILE)) selected = i;
+        }
+        index = (unsigned)(selected / 16 * 16);
+    }
+    if (act == 2)
+    {
+        if (index >= (unsigned)KL.n) { unlock(); out[0] = 1; return 1; }
+        const char *v = KL.v[index];
+        bool chosen = true;
+        char t[1100];
+        if (k_page == P_MACHINES) u_copy(G.machine, sizeof G.machine, v);
+        else switch (v[0])
+        {
+        case E_DRIVES: k_drives = true; chosen = false; break;
+        case E_DRIVE: k_drives = false; u_copy(k_dir, sizeof k_dir, v + 1); chosen = false; break;
+        case E_UP:
+            parent(k_dir);
+            if (strlen(k_dir) == 2 && k_dir[1] == ':') u_copy(k_dir + 2, 2, "\\");
+            if (!k_dir[0]) u_copy(k_dir, sizeof k_dir, "/");
+            chosen = false;
+            break;
+        case E_DIR: u_join(t, sizeof t, k_dir, v + 1); u_copy(k_dir, sizeof k_dir, t); chosen = false; break;
+        case E_NONE: page_value(k_page)[0] = 0; break;
+        default: u_join(t, sizeof t, k_dir, v + 1); u_copy(page_value(k_page), sizeof G.game, t); break;
+        }
+        if (chosen) { settings_save(); unlock(); out[0] = 1; return 1; }
+        k_relist();
+        index = 0;
+    }
+    out[k++] = 0;
+    out[k++] = (uint8_t)KL.n; out[k++] = (uint8_t)(KL.n >> 8);
+    out[k++] = (uint8_t)selected; out[k++] = (uint8_t)(selected >> 8);
+    out[k++] = (uint8_t)index; out[k++] = (uint8_t)(index >> 8);
+    size_t nat = k++;
+    const char *d = k_page == P_MACHINES ? "The machines" : k_drives ? "The PC's drives" : k_dir;
+    size_t dl = strlen(d);
+    if (dl > 39) d += dl - 39;
+    out[k++] = ' ';
+    memcpy(out + k, d, strlen(d) + 1);
+    k += strlen(d) + 1;
+    uint8_t n = 0;
+    for (unsigned i = index; i < (unsigned)KL.n && n < 16; i++)
+    {
+        const char *v = KL.v[i];
+        char t[64];
+        if (k_page == P_MACHINES) snprintf(t, sizeof t, " %s", v);          // (as the menu's: a letter in)
+        else if (v[0] == E_DIR) snprintf(t, sizeof t, " [%s]", v + 1);
+        else snprintf(t, sizeof t, " %s", v + 1);
+        t[40] = 0;
+        size_t l = strlen(t);
+        if (k + l + 1 > cap) break;
+        memcpy(out + k, t, l + 1);
+        k += l + 1;
+        n++;
+    }
+    out[nat] = n;
+    unlock();
+    return k;
 }
 
 static void menu_start(void)
@@ -1234,6 +1422,7 @@ enum { K_UP = 1, K_DOWN, K_LEFT, K_RIGHT, K_OK, K_BACK };
 
 static void menu_key(int key)
 {
+    if (msx_kpage) k_pcver++;           // (the window's own keys: the K page follows them)
     if (page != P_MAIN)
     {
         if (key == K_UP && sel[page] > 0) sel[page]--;
@@ -1451,6 +1640,11 @@ static void win_inject(const uint8_t r[11], int dx, int dy, int btn)
                 in[k].ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
                 in[k].ki.dwFlags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | ((r[row] & (1 << bit)) ? KEYEVENTF_KEYUP : 0);
                 in[k].ki.dwExtraInfo = INJECTED;
+                {
+                    char t[64];         // (gamelink.log: each key given to Windows, for when it goes wrong)
+                    snprintf(t, sizeof t, "row %d bit %d -> key 0x%02X %s", row, bit, (unsigned)vk, (r[row] & (1 << bit)) ? "up" : "down");
+                    omsx_log("windows: ", t);
+                }
                 k++;
             }
         win_sent[row] = r[row];
@@ -1746,6 +1940,23 @@ static int run(void *arg)
         }
         // MSX keys: Windows: the MSX's keys and mouse to every program; the game has the PC's own then
         bool winkeys = G.winkeys && !menu_open && console_mode && !link_lost;
+        if (playing || winkeys)
+        {
+            // gamelink.log: the MSX's rows and joysticks as they came (and the PC's own keys in the window),
+            // for when a key comes out wrong
+            static uint8_t logged[13], logged_pc[11];
+            if (memcmp(logged, r, 11) || logged[11] != ja || logged[12] != jb || memcmp(logged_pc, pc_rows, 11))
+            {
+                char t[160];
+                snprintf(t, sizeof t, "%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X  joy %02X %02X  pc %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], ja, jb, pc_rows[0], pc_rows[1], pc_rows[2],
+                         pc_rows[3], pc_rows[4], pc_rows[5], pc_rows[6], pc_rows[7], pc_rows[8], pc_rows[9], pc_rows[10]);
+                omsx_log("msx rows: ", t);
+                memcpy(logged, r, 11);
+                logged[11] = ja; logged[12] = jb;
+                memcpy(logged_pc, pc_rows, 11);
+            }
+        }
         if (winkeys) win_inject(r, mdx * 2, mdy * 2, mbtn);
         else if (win_keys_on) win_inject_off();
         win_keys_on = winkeys;
@@ -1767,6 +1978,35 @@ static int run(void *arg)
         }
         bool flip = pc_menu;                // (F12 on the PC: the menu)
         pc_menu = false;
+        // the K page's asks: its menu (the game waits), Start / Back to the game / Reset, back to PicoAmp
+        if (kreq_open >= 0)
+        {
+            int o = kreq_open;
+            kreq_open = -1;
+            if (playing && menu_open != (bool)o) flip = true;
+            else if (!playing && o) menu_open = true;
+            page = P_MAIN;
+        }
+        if (kreq_do >= 0)
+        {
+            int i = kreq_do;
+            kreq_do = -1;
+            if ((i == I_START && !playing) || i == I_RESET) { menu_start(); gate = true; }
+        }
+        if (kreq_sel >= 0)
+        {
+            int id = kreq_sel;
+            kreq_sel = -1;
+            make_visible();
+            for (int i = 0; i < n_visible; i++) if (visible[i] == id) sel[P_MAIN] = i;
+            page = P_MAIN;
+        }
+        if (kreq_leave)
+        {
+            kreq_leave = false;
+            console_mode = false;
+            if (playing && menu_open) flip = true;
+        }
         if (flip && link_lost) { console_mode = false; link_lost = false; flip = false; if (playing == 2) omsx_cmd("set pause off"); }   // (the PC alone)
         if (gate)
         {
@@ -1775,7 +2015,7 @@ static int run(void *arg)
             if (all_up) gate = false;
         }
         // SELECT + STOP held (the link firmware's console): the menu
-        if (console_mode)
+        if (console_mode && !msx_kpage)     // (the K page holds its own: it asks for its menu)
         {
             if (!(r[7] & 0x40) && !(r[7] & 0x10)) hold++; else hold = 0;
             if (hold == HOLD_FRAMES) flip = true;
@@ -1843,7 +2083,7 @@ static int run(void *arg)
                 snprintf(status, sizeof status, "openMSX stopped%s%s", omsx_last[0] ? ": " : " (see gamelink.log)", omsx_last);
                 omsx_log("stopped", "");
             }
-            else if (hold == 0 && !gate) omsx_input(r, ja);
+            else if (hold == 0 && !gate) omsx_input(rg, winkeys ? 0xFF : ja);    // (MSX keys: Windows: not the game's)
             draw_menu();
             if (link_lost && !menu_open)
             {
@@ -1920,8 +2160,19 @@ void console_hello(const uint8_t id[3], bool fresh)
     if (start) ensure_thread();
 }
 
+// a joystick port's directions as a joystick can give them: up with down, or left with right, is no
+// joystick (a mouse at rest reads all four, and a mouse not known as one would hold them): let go
+static uint8_t joy_sane(uint8_t j)
+{
+    if (!(j & 0x01) && !(j & 0x02)) j |= 0x03;
+    if (!(j & 0x04) && !(j & 0x08)) j |= 0x0C;
+    return j;
+}
+
 void console_input(const uint8_t rows[11], uint8_t a, uint8_t b, const uint8_t *mouse)
 {
+    a = joy_sane(a);
+    b = joy_sane(b);
     lock();
     memcpy(in_rows, rows, 11);
     in_a = a;
