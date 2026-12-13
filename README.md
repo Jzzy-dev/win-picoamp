@@ -226,17 +226,25 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
     left out, it is the same slot), openMSX's `-cartb`.
   * The link both ways: the MSX reset (LINK.ROM's first hellos say so) stops the game, the menu; the
     MSX not heard for 3 s (its cable) lets the game wait until it is back (F12: on with the PC alone).
+  * PicoAmp for MSX's K page: the menu is the MSX's own (labels, cursor, scrolling); PicoAmp answers
+    its requests 8 KMENU (the values of the items shown, one changed, Start / Back to the game / Reset,
+    back to PicoAmp, the MSX's cursor (the window's bar follows), only the values (the MSX asks now
+    and then: what the window's keys changed, its bar, show there too)) and 9 KFILES (a list at the one chosen, 16 entries at a time, one chosen: a folder's
+    list or done), from a file list of its own (the window's page stays the PC's).
   * Mouse: an MSX mouse (LINK.ROM finds one in either port: at rest it reads 0, 0, which no joystick
     can) goes to blueMSX as a mouse in that port, with the PC's mouse in the window too (`mouse` =
     the MSX's, port 1, port 2, none). The core needs its PicoAmp patch (`bluemsx_picoamp_mouse`, its
     libretro mouse). openMSX gets its own mouse plugged in, for the PC's mouse in its window.
+  * MSX keys: Windows: each row the MSX sent and each key given to Windows go to `gamelink.log`
+    (for when a key comes out wrong). The emulators get none of the MSX's keys meanwhile.
   * MSX keys: Windows: the MSX's keyboard and mouse as the PC's, for every program (SendInput; the
     game gets the PC's own keys then). SELECT + STOP still opens the menu, to switch it off.
   * Screen: `screen = N` (Windows' display number): the window, and openMSX's, full screen on that
     screen; not on, Windows is asked once to extend the desktop to it.
   * Tests: `tests/console_cart.py` (the menu, the machine made, the game's keys, the menu again),
     `tests/console2_cart.py` (folders, cartridge 2, the link lost and back, the reset, None),
-    `tests/mouse_cart.py` (the MSX's mouse in blueMSX, with `tests/mousetest.rom`) and
+    `tests/mouse_cart.py` (the MSX's mouse in blueMSX, with `tests/mousetest.rom`),
+    `tests/kmenu_cart.py` (the K page's requests: values, a change, lists, Start, the menu, back) and
     `tests/omsx_cart.py` (openMSX's arguments and keys, with a stand-in).
 * **The cable after an MSX reset**: PicoAmp for MSX's hello in the middle of a session (the MSX was
   reset, the cable stayed) is answered again; before, it was taken for a request and the cable stayed

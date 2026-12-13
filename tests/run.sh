@@ -835,6 +835,26 @@ check "mouse: its left button (blue)" "$ms" "^shot 4 272x240 blue$"
 check "mouse: none chosen (saved)" "$ms" "^mouse '3'$"
 check "mouse: none: a joystick port again (255: red)" "$ms" "^shot 5 272x240 red$"
 
+# PicoAmp for MSX's K page: its own menu, the PC's values, the files, Start, the menu again, back
+KM=build/test/kmenu
+rm -rf $KM; mkdir -p $KM/cfg $KM/games/More $KM/core
+cp "$GAME_CORE" $KM/core/; cp -r "$(dirname "$GAME_CORE")/system" $KM/core/
+rm -rf "$KM/core/system/bluemsx/Machines/PicoAmp Link"
+cp tests/keytest.rom "$KM/games/Key test.rom"; cp tests/keytest.rom "$KM/games/More/Key test 2.rom"
+printf "[games]\r\ngames = $PWD/$KM/games\r\ngame_core = $PWD/$KM/core/$(basename "$GAME_CORE")\r\n" > $KM/cfg/picoamp.ini
+km=$(timeout 120 python3 tests/kmenu_cart.py $BIN $PWD/$KM/cfg 2>&1)
+check "K page: the values (the console opens)" "$km" "^items 25 first \[0, 2, 3, 4, 5, 6\] playing 0 menu 1$"
+check "K page: values as text" "$km" "^machine MSX2+ - C-BIOS | game None (BASIC)$"
+check "K page: a value changed, and back" "$km" "^scc back off$"
+check "K page: a list, at the one chosen" "$km" "^list (4, 0, 0, 'games', \['None (BASIC)', '\[..\] the folder above', '\[More\]', 'Key test.rom'\])$"
+check "K page: into a folder" "$km" "^into (3, 0, 0, 'More', "
+check "K page: a file chosen" "$km" "^game Key test 2.rom$"
+check "K page: the menu (the game waits)" "$km" "^menu Menu (Key test 2.rom paused) playing 1 reset shown True$"
+check "K page: back to the game" "$km" "^back Key test 2.rom$"
+check "K page: back to PicoAmp (the game goes on)" "$km" "^left Key test 2.rom$"
+check "K page: the window's bar follows the MSX's cursor" "$km" "^bar follows 5 pcver"
+check "K page: a key in the window: the MSX is told (its bar on Reset, one more)" "$km" "^window moved 1 pcver 1$"
+
 O=build/test/omsx
 rm -rf $O; mkdir -p $O/cfg $O/games
 cp tests/keytest.rom "$O/games/Key test.rom"

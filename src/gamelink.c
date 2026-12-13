@@ -100,6 +100,9 @@ size_t gamelink_request(const uint8_t *a, size_t n, uint8_t *out, size_t cap)
     }
     else if (op == 4) { console_stop(); last_error[0] = 0; }
     else if (op == 6 && n >= 4) console_hello(a + 1, n >= 5 && a[4]);   // the link firmware's console: its ID bytes (then 1: just started)
+    // 8 KMENU, PicoAmp for MSX's K page (its own menu): the MSX's ID bytes, act, item, arg; the console as
+    // for the hello, then the values (console_kmenu). 9 KFILES: act, item, u16 index (console_kfiles)
+    else if (op == 8 && n >= 7 && a[4] != 3) console_hello(a + 1, false);
     int st = state_now(text, sizeof text);
     size_t k = 0;
     out[k++] = op;
@@ -108,6 +111,14 @@ size_t gamelink_request(const uint8_t *a, size_t n, uint8_t *out, size_t cap)
     if (tl > 79) tl = 79;
     for (size_t j = 0; j < tl; j++) out[k++] = (uint8_t)text[j] >= 32 && (uint8_t)text[j] < 127 ? (uint8_t)text[j] : '?';
     out[k++] = 0;
+    if ((op == 8 && n >= 7) || (op == 9 && n >= 5))
+    {
+        size_t room = cap - k > 700 - k ? 700 - k : cap - k;        // (the engine keeps 720)
+        unlock();
+        if (op == 8) k += console_kmenu(a[4], a[5], a[6], out + k, room);
+        else k += console_kfiles(a[1], a[2], (unsigned)(a[3] | a[4] << 8), out + k, room);
+        lock();
+    }
     if (op == 2)
     {
         unsigned first = n >= 3 ? (unsigned)(a[1] | a[2] << 8) : 0;
