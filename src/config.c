@@ -29,6 +29,7 @@ static void defaults(void)
     cfg.pic_interval = 10;
     cfg.mk_refresh = 60;
     cfg.msx_port = 8765;
+    cfg.avsq_port = 8770;
     cfg.msx_kbps = 160;
     cfg.movie_kbps = 96;                // (0 is AAC: never by default)
     cfg.sonos_bars = true;
@@ -130,6 +131,7 @@ void config_load(void)
         else if (!u_stricmp(k, "msx_link")) cfg.msx_link = yes(v);
         else if (!u_stricmp(k, "usb_cable")) cfg.usb_off = !yes(v);
         else if (!u_stricmp(k, "msx_port")) cfg.msx_port = atoi(v);
+        else if (!u_stricmp(k, "av_square_port")) cfg.avsq_port = atoi(v);
         else if (!u_stricmp(k, "msx_kbps")) cfg.msx_kbps = atoi(v);
         else if (!u_stricmp(k, "sonos_ip")) u_copy(cfg.sonos_ip, sizeof cfg.sonos_ip, v);
         else if (!u_stricmp(k, "sonos_bars")) cfg.sonos_bars = yes(v);
@@ -153,6 +155,7 @@ void config_load(void)
     }
     free(text);
     if (cfg.msx_port < 1 || cfg.msx_port > 65535) cfg.msx_port = 8765;
+    if (cfg.avsq_port < 0 || cfg.avsq_port > 65535) cfg.avsq_port = 8770;
     if (cfg.msx_kbps != 128 && cfg.msx_kbps != 192 && cfg.msx_kbps != 112 && cfg.msx_kbps != 96) cfg.msx_kbps = 160;
     { int sc_, bw_, bh_; if (!ptvw_mode(cfg.movie_mode, &sc_, &bw_, &bh_)) u_copy(cfg.movie_mode, sizeof cfg.movie_mode, "s8"); }
     if (cfg.movie_bright < -2 || cfg.movie_bright > 3) cfg.movie_bright = 0;
@@ -239,8 +242,9 @@ void config_save(void)
             "[msx]\r\n"
             "; the MSX link (K): PicoAmp on the MSX plays what this PC plays, at http://<this PC>:<port>/stream.mp3;\r\n"
             "; kbps: the stream's MP3 bitrate (128, 160, 192)\r\n"
-            "msx_link = %s\r\nmsx_port = %d\r\nmsx_kbps = %d\r\nusb_cable = %s\r\n",
-            cfg.msx_link ? "on" : "off", cfg.msx_port, cfg.msx_kbps, cfg.usb_off ? "off" : "on");
+            "; av_square_port: the MSX AV Square in openMSX on this PC comes on the cable here (0: off)\r\n"
+            "msx_link = %s\r\nmsx_port = %d\r\nmsx_kbps = %d\r\nusb_cable = %s\r\nav_square_port = %d\r\n",
+            cfg.msx_link ? "on" : "off", cfg.msx_port, cfg.msx_kbps, cfg.usb_off ? "off" : "on", cfg.avsq_port);
     if (n > 0 && (size_t)n < sizeof buf)
         n += snprintf(buf + n, sizeof buf - (size_t)n,
             "[sonos]\r\n"
