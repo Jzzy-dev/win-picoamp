@@ -185,6 +185,9 @@ PicoAmp can be the screen and remote of music it does not play itself, and pass 
     "PICOAMP USB 1" and gets the same answers, so its radio, covers, lyrics, news, markets, weather,
     Sonos and Network go over the PC's network. Its https (the ESP-01 would encrypt it): the PC
     makes the request with its own HTTPS client (WinHTTP) and hands back the reply.
+  * **The MSX AV Square** (PicoAmp for MSX in openMSX on this PC): its cable is a connection to
+    127.0.0.1:8770, where PicoAmp listens (`av_square_port` in picoamp.ini, 0: off). The same
+    bytes as on the cable, so everything above works for it as for the cartridge.
   * Only fetch videos you may download (yours, or ones their makers allow).
 * **The game link** (gamelink.c, retrohost.c; PicoAmp for MSX v1.16, its **K** page, on the USB cable):
   a game runs here, in PicoAmp itself, in the [blueMSX](https://github.com/libretro/blueMSX-libretro)

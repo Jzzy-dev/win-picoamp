@@ -46,6 +46,7 @@ typedef int sock_t;
 #include "sys.h"
 #include "net.h"
 #include "gamelink.h"
+#include "config.h"
 
 #define FN_NETSTATE 3
 #define FN_UDPOPEN  8
@@ -189,6 +190,73 @@ static bool ser_write(ser_t f, const uint8_t *p, int n)
     return true;
 }
 #endif
+
+// ---------------------------------------------------------------- the link: a port or the MSX AV Square
+// The MSX AV Square (the cartridge in openMSX on this PC) comes as a TCP connection to
+// 127.0.0.1:<av_square_port>; it says and hears the same bytes as the cartridge on its cable.
+typedef struct { bool sock; ser_t f; sock_t s; } link_t;
+
+static int link_read(link_t *l, uint8_t *p, int n, unsigned ms)
+{
+    if (!l->sock) return ser_read(l->f, p, n, ms);
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(l->s, &r);
+    struct timeval tv = { (long)(ms / 1000), (long)(ms % 1000) * 1000 };
+    int k = select((int)l->s + 1, &r, NULL, NULL, &tv);
+    if (k < 0) return -1;
+    if (k == 0) return 0;
+    k = (int)recv(l->s, (char *)p, n, 0);
+    return k > 0 ? k : -1;              // (0: openMSX went)
+}
+
+static bool link_write(link_t *l, const uint8_t *p, int n)
+{
+    if (!l->sock) return ser_write(l->f, p, n);
+    while (n > 0)
+    {
+        int k = (int)send(l->s, (const char *)p, n, 0);
+        if (k <= 0) return false;
+        p += k;
+        n -= k;
+    }
+    return true;
+}
+
+// the listening socket for the MSX AV Square (BAD when off or the port is taken)
+static sock_t emu_listen(int port)
+{
+    sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef _WIN32
+    if (s == INVALID_SOCKET) return s;
+#else
+    if (s < 0) return s;
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);     // (this PC only)
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1)) { sock_close(s); return (sock_t)-1; }
+    return s;
+}
+
+// an MSX AV Square that came (waiting up to ms); BAD: none
+static sock_t emu_accept(sock_t ls, unsigned ms)
+{
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(ls, &r);
+    struct timeval tv = { 0, (long)ms * 1000 };
+    if (select((int)ls + 1, &r, NULL, NULL, &tv) <= 0) return (sock_t)-1;
+    sock_t c = accept(ls, NULL, NULL);
+    if (c == (sock_t)-1) return c;
+    int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    return c;
+}
 
 // ---------------------------------------------------------------- the network
 // an https connection: the cartridge's request, then the reply from this PC's client
@@ -422,7 +490,7 @@ static void close_all(void)
 // the answer: [fn][rc][len][payload]
 static uint8_t *ans;
 static size_t ans_cap;
-static bool reply(ser_t f, uint8_t fn, uint8_t rc, const uint8_t *p, size_t n)
+static bool reply(link_t *f, uint8_t fn, uint8_t rc, const uint8_t *p, size_t n)
 {
     if (rc) n = 0;
     if (4 + n > ans_cap) { ans_cap = 4 + n + 1024; ans = realloc(ans, ans_cap); if (!ans) return false; }
@@ -432,7 +500,7 @@ static bool reply(ser_t f, uint8_t fn, uint8_t rc, const uint8_t *p, size_t n)
     ans[3] = (uint8_t)n;
     if (n) memcpy(ans + 4, p, n);
     bytes_out += n;
-    return ser_write(f, ans, (int)(4 + n));
+    return link_write(f, ans, (int)(4 + n));
 }
 
 // PicoAmp's questions about the cartridge's card (vesp_card): the cartridge asks for
@@ -442,7 +510,7 @@ static bool card_has_q, card_asked, card_done;
 static char *card_a;
 static size_t card_a_cap, card_a_n;
 
-static bool request(ser_t f, uint8_t fn, const uint8_t *a, size_t len)
+static bool request(link_t *f, uint8_t fn, const uint8_t *a, size_t len)
 {
     requests++;
     switch (fn)
@@ -654,7 +722,7 @@ static void say(const char *s)
 }
 
 // one cartridge on one port, until it goes
-static void serve(ser_t f, const char *name)
+static void serve(link_t *f, const char *name)
 {
     // its hello first (up to 3 s)
     char line[64];
@@ -664,7 +732,7 @@ static void serve(ser_t f, const char *name)
     while (run && !hello && sys_millis() - t0 < 3000)
     {
         uint8_t b[64];
-        int k = ser_read(f, b, sizeof b, 100);
+        int k = link_read(f, b, sizeof b, 100);
         if (k < 0) return;
         for (int i = 0; i < k && !hello; i++)
         {
@@ -675,8 +743,8 @@ static void serve(ser_t f, const char *name)
     if (!hello) return;
     // (its other hellos still on their way: let them in, then drop them)
     sys_sleep_ms(30);
-    { uint8_t b[256]; while (ser_read(f, b, sizeof b, 10) > 0) { } }
-    if (!ser_write(f, (const uint8_t *)"VESP 1\n", 7)) return;
+    { uint8_t b[256]; while (link_read(f, b, sizeof b, 10) > 0) { } }
+    if (!link_write(f, (const uint8_t *)"VESP 1\n", 7)) return;
     snprintf(port_name, sizeof port_name, "%s", name);
     connected = true;
     char m[120];
@@ -687,7 +755,7 @@ static void serve(ser_t f, const char *name)
     size_t have = 0;
     while (run && q)
     {
-        int k = ser_read(f, q + have, (int)(65536 + 3 - have), 200);
+        int k = link_read(f, q + have, (int)(65536 + 3 - have), 200);
         if (k < 0) break;
         have += (size_t)k;
         size_t at = 0;
@@ -703,7 +771,7 @@ static void serve(ser_t f, const char *name)
                 uint8_t *nl = memchr(q + at, '\n', have - at);
                 if (!nl) break;
                 at = (size_t)(nl - q) + 1;
-                if (!ser_write(f, (const uint8_t *)"VESP 1\n", 7)) goto gone;
+                if (!link_write(f, (const uint8_t *)"VESP 1\n", 7)) goto gone;
                 continue;
             }
             size_t len = (size_t)q[at + 1] << 8 | q[at + 2];
@@ -729,19 +797,29 @@ static int main_loop(void *arg)
     WSAStartup(MAKEWORD(2, 2), &wd);
 #endif
     say("PicoTube's USB cable: waiting for the cartridge");
+    sock_t ls = cfg.avsq_port > 0 ? emu_listen(cfg.avsq_port) : (sock_t)-1;
     while (run)
     {
         char names[4][16];
         int n = find_ports(names, 4);
         for (int i = 0; i < n && run; i++)
         {
-            ser_t f = ser_open(names[i]);
-            if (f == BAD_SER) continue;
-            serve(f, names[i]);
-            ser_close(f);
+            link_t l = { false, ser_open(names[i]), (sock_t)-1 };
+            if (l.f == BAD_SER) continue;
+            serve(&l, names[i]);
+            ser_close(l.f);
         }
-        for (int i = 0; i < 20 && run; i++) sys_sleep_ms(100);
+        // (2 s until the ports are looked at again; the MSX AV Square meanwhile)
+        for (int i = 0; i < 20 && run; i++)
+        {
+            if (ls == (sock_t)-1) { sys_sleep_ms(100); continue; }
+            link_t l = { true, BAD_SER, emu_accept(ls, 100) };
+            if (l.s == (sock_t)-1) continue;
+            serve(&l, "MSX AV Square");
+            sock_close(l.s);
+        }
     }
+    if (ls != (sock_t)-1) sock_close(ls);
     return 0;
 }
 

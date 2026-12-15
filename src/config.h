@@ -67,6 +67,7 @@ typedef struct
     char   pic_folder[1024]; // the screensaver's folder ("": the Pictures folder)
     // [msx]
     bool   usb_off;          // PicoTube's USB cable not looked for (usb_cable = off)
+    int    avsq_port;        // the MSX AV Square (openMSX) as a cartridge on the cable: 127.0.0.1:port (0: off)
     bool   msx_link;         // the MSX link: PicoAmp on the MSX plays what this PC plays (msxlink.c)
     int    msx_port;
     int    msx_kbps;         // the stream's MP3 bitrate
